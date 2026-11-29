@@ -3,7 +3,7 @@ import { openDb } from "./db";
 import { loadSigningKey } from "./keys";
 import { createLogger } from "./log";
 import { createSecretBox } from "./mfa";
-import { type AuthConfig, createRoutes, instrument } from "./routes";
+import { type AuthConfig, createRoutes, errorBody, instrument } from "./routes";
 
 export type ServerOptions = Partial<AuthConfig> & {
     port?: number;
@@ -69,7 +69,7 @@ export async function startServer(options: ServerOptions = {}) {
         port,
         routes: createRoutes(config),
         fetch: instrument(config.logger, "unmatched", () =>
-            Response.json({ error: "Not found" }, { status: 404 }),
+            Response.json(errorBody("not_found"), { status: 404 }),
         ),
     });
     const { from, to } = config.db.migrated;

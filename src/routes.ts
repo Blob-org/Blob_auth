@@ -76,6 +76,35 @@ export function maskEmail(email: string) {
     return at > 0 ? `${email[0]}***${email.slice(at)}` : "***";
 }
 
+// Every error this service answers with. `code` is stable and clients key
+// on it (blob_frontend translates it); `error` is English text for people
+// reading responses and logs, and may be reworded.
+const ERRORS = {
+    rate_limited: "Too many requests",
+    invalid_email: "Invalid email",
+    invalid_password_length: "Password must be 8-256 characters",
+    email_taken: "Email already registered",
+    invalid_credentials: "Invalid email or password",
+    mfa_token_expired: "Your sign-in expired. Sign in again.",
+    invalid_code: "Invalid code",
+    wrong_password: "Wrong password",
+    mfa_already_on: "MFA is already on",
+    mfa_not_on: "MFA is not on",
+    mfa_setup_required: "Start with /mfa/setup",
+    unauthorized: "Unauthorized",
+    not_logged_in: "Not logged in",
+    session_expired: "Session expired",
+    erase_failed: "Could not erase your data, try again",
+    internal_error: "Internal server error",
+    not_found: "Not found",
+} as const;
+
+export type ErrorCode = keyof typeof ERRORS;
+
+export const ERROR_CODES = Object.keys(ERRORS) as ErrorCode[];
+
+export const errorBody = (code: ErrorCode) => ({ error: ERRORS[code], code });
+
 function withFields(log: Logger, base: LogFields): Logger {
     return {
         debug: (message, fields) => log.debug(message, { ...base, ...fields }),
@@ -109,10 +138,9 @@ export function instrument<R extends Request>(
             response = await handler(request, server, ctx);
         } catch (err) {
             ctx.log.error("unhandled error", { route, error: String(err) });
-            response = Response.json(
-                { error: "Internal server error" },
-                { status: 500 },
-            );
+            response = Response.json(errorBody("internal_error"), {
+                status: 500,
+            });
         }
         response.headers.set("X-Request-Id", requestId);
         ctx.log.info("request", {
@@ -164,6 +192,14 @@ export function createRoutes(config: AuthConfig) {
 
     const json = (body: unknown, status = 200) =>
         Response.json(body, { status, headers: corsHeaders });
+
+    // An error response: English `error` text plus a stable `code` that
+    // clients map to text in the user's language.
+    const fail = (
+        code: ErrorCode,
+        status: number,
+        extra: Record<string, unknown> = {},
+    ) => json({ ...errorBody(code), ...extra }, status);
 
     const preflight = () =>
         new Response(null, { status: 204, headers: corsHeaders });
@@ -343,7 +379,7 @@ export function createRoutes(config: AuthConfig) {
                         reason: "rate_limited",
                         clientIp: ip,
                     });
-                    return json({ error: "Too many requests" }, 429);
+                    return fail("rate_limited", 429);
                 }
                 const { email, password } = await readCredentials(request);
                 const reject = (reason: string) =>
@@ -353,18 +389,15 @@ export function createRoutes(config: AuthConfig) {
                     });
                 if (!emailPattern.test(email) || email.length > 254) {
                     reject("invalid_email");
-                    return json({ error: "Invalid email" }, 400);
+                    return fail("invalid_email", 400);
                 }
                 if (password.length < 8 || password.length > 256) {
                     reject("invalid_password");
-                    return json(
-                        { error: "Password must be 8-256 characters" },
-                        400,
-                    );
+                    return fail("invalid_password_length", 400);
                 }
                 if (db.findUserByEmail(email)) {
                     reject("duplicate");
-                    return json({ error: "Email already registered" }, 409);
+                    return fail("email_taken", 409);
                 }
 
                 const user = db.createUser(
@@ -382,7 +415,7 @@ export function createRoutes(config: AuthConfig) {
                 const ip = clientIp(request, server);
                 if (!allow(ip)) {
                     ctx.log.warn("login rate limited", { clientIp: ip });
-                    return json({ error: "Too many requests" }, 429);
+                    return fail("rate_limited", 429);
                 }
                 const { email, password } = await readCredentials(request);
                 const user = db.findUserByEmail(email);
@@ -398,7 +431,7 @@ export function createRoutes(config: AuthConfig) {
                         clientIp: ip,
                         reason: user ? "wrong_password" : "unknown_email",
                     });
-                    return json({ error: "Invalid email or password" }, 401);
+                    return fail("invalid_credentials", 401);
                 }
 
                 ctx.userId = user.id;
@@ -431,7 +464,7 @@ export function createRoutes(config: AuthConfig) {
                 const ip = clientIp(request, server);
                 if (!allow(ip)) {
                     ctx.log.warn("mfa rate limited", { clientIp: ip });
-                    return json({ error: "Too many requests" }, 429);
+                    return fail("rate_limited", 429);
                 }
                 const body = await readBody(request);
                 const restart = (reason: string, userId?: string) => {
@@ -440,13 +473,7 @@ export function createRoutes(config: AuthConfig) {
                         clientIp: ip,
                         ...(userId ? { userId } : {}),
                     });
-                    return json(
-                        {
-                            error: "Your sign-in expired. Sign in again.",
-                            restart: true,
-                        },
-                        401,
-                    );
+                    return fail("mfa_token_expired", 401, { restart: true });
                 };
 
                 const claims = await readMfaToken(field(body, "mfaToken"));
@@ -474,7 +501,7 @@ export function createRoutes(config: AuthConfig) {
                         userId: user.id,
                         clientIp: ip,
                     });
-                    return json({ error: "Invalid code" }, 401);
+                    return fail("invalid_code", 401);
                 }
                 // One sign-in per step-two token.
                 recordMfaAttempt(
@@ -505,10 +532,10 @@ export function createRoutes(config: AuthConfig) {
             OPTIONS: preflight,
             POST: async (request, _server, ctx) => {
                 const user = await authenticate(request);
-                if (!user) return json({ error: "Unauthorized" }, 401);
+                if (!user) return fail("unauthorized", 401);
                 ctx.userId = user.id;
                 if (user.totp_enabled_at) {
-                    return json({ error: "MFA is already on" }, 409);
+                    return fail("mfa_already_on", 409);
                 }
                 // Replaces any unfinished setup. MFA stays off until
                 // /mfa/enable proves the app has the secret.
@@ -532,16 +559,16 @@ export function createRoutes(config: AuthConfig) {
                 const ip = clientIp(request, server);
                 if (!allow(ip)) {
                     ctx.log.warn("mfa rate limited", { clientIp: ip });
-                    return json({ error: "Too many requests" }, 429);
+                    return fail("rate_limited", 429);
                 }
                 const user = await authenticate(request);
-                if (!user) return json({ error: "Unauthorized" }, 401);
+                if (!user) return fail("unauthorized", 401);
                 ctx.userId = user.id;
                 if (user.totp_enabled_at) {
-                    return json({ error: "MFA is already on" }, 409);
+                    return fail("mfa_already_on", 409);
                 }
                 if (!user.totp_secret) {
-                    return json({ error: "Start with /mfa/setup" }, 400);
+                    return fail("mfa_setup_required", 400);
                 }
                 const body = await readBody(request);
                 const step = matchTotp(
@@ -555,7 +582,7 @@ export function createRoutes(config: AuthConfig) {
                         userId: user.id,
                         clientIp: ip,
                     });
-                    return json({ error: "Invalid code" }, 401);
+                    return fail("invalid_code", 401);
                 }
 
                 const recoveryCodes = generateRecoveryCodes();
@@ -580,13 +607,13 @@ export function createRoutes(config: AuthConfig) {
                 const ip = clientIp(request, server);
                 if (!allow(ip)) {
                     ctx.log.warn("mfa rate limited", { clientIp: ip });
-                    return json({ error: "Too many requests" }, 429);
+                    return fail("rate_limited", 429);
                 }
                 const user = await authenticate(request);
-                if (!user) return json({ error: "Unauthorized" }, 401);
+                if (!user) return fail("unauthorized", 401);
                 ctx.userId = user.id;
                 if (!user.totp_enabled_at) {
-                    return json({ error: "MFA is not on" }, 400);
+                    return fail("mfa_not_on", 400);
                 }
                 const body = await readBody(request);
                 if (
@@ -599,7 +626,7 @@ export function createRoutes(config: AuthConfig) {
                         reason: "wrong_password",
                         userId: user.id,
                     });
-                    return json({ error: "Wrong password" }, 401);
+                    return fail("wrong_password", 401);
                 }
                 if (!(await checkSecondFactor(user, field(body, "code")))) {
                     ctx.log.warn("mfa failed", {
@@ -608,7 +635,7 @@ export function createRoutes(config: AuthConfig) {
                         userId: user.id,
                         clientIp: ip,
                     });
-                    return json({ error: "Invalid code" }, 401);
+                    return fail("invalid_code", 401);
                 }
                 db.disableTotp(user.id);
                 ctx.log.info("mfa disabled", { userId: user.id });
@@ -631,7 +658,7 @@ export function createRoutes(config: AuthConfig) {
                         reason: token ? "unknown_token" : "no_cookie",
                     });
                     clearRefreshCookie(request);
-                    return json({ error: "Not logged in" }, 401);
+                    return fail("not_logged_in", 401);
                 }
                 if (stored.revoked_at !== null) {
                     // A rotated-out token was used again: it was probably stolen.
@@ -641,7 +668,7 @@ export function createRoutes(config: AuthConfig) {
                         userId: stored.user_id,
                     });
                     clearRefreshCookie(request);
-                    return json({ error: "Not logged in" }, 401);
+                    return fail("not_logged_in", 401);
                 }
                 if (stored.expires_at <= Date.now()) {
                     ctx.log.info("refresh rejected", {
@@ -649,7 +676,7 @@ export function createRoutes(config: AuthConfig) {
                         userId: stored.user_id,
                     });
                     clearRefreshCookie(request);
-                    return json({ error: "Session expired" }, 401);
+                    return fail("session_expired", 401);
                 }
 
                 // The session keeps the strength it was opened with.
@@ -690,7 +717,7 @@ export function createRoutes(config: AuthConfig) {
             GET: async (request, _server, ctx) => {
                 const user = await authenticate(request);
                 if (!user) {
-                    return json({ error: "Unauthorized" }, 401);
+                    return fail("unauthorized", 401);
                 }
                 ctx.userId = user.id;
                 return json({
@@ -708,11 +735,11 @@ export function createRoutes(config: AuthConfig) {
                         reason: "rate_limited",
                         clientIp: ip,
                     });
-                    return json({ error: "Too many requests" }, 429);
+                    return fail("rate_limited", 429);
                 }
                 const user = await authenticate(request);
                 if (!user) {
-                    return json({ error: "Unauthorized" }, 401);
+                    return fail("unauthorized", 401);
                 }
                 ctx.userId = user.id;
                 const body = await readBody(request);
@@ -726,7 +753,7 @@ export function createRoutes(config: AuthConfig) {
                         reason: "wrong_password",
                         userId: user.id,
                     });
-                    return json({ error: "Wrong password" }, 401);
+                    return fail("wrong_password", 401);
                 }
                 if (
                     user.totp_enabled_at &&
@@ -736,7 +763,7 @@ export function createRoutes(config: AuthConfig) {
                         reason: "wrong_code",
                         userId: user.id,
                     });
-                    return json({ error: "Invalid code" }, 401);
+                    return fail("invalid_code", 401);
                 }
 
                 // Other services erase first. If one fails the account stays,
@@ -759,10 +786,7 @@ export function createRoutes(config: AuthConfig) {
                             service: new URL(url).host,
                             status,
                         });
-                        return json(
-                            { error: "Could not erase your data, try again" },
-                            502,
-                        );
+                        return fail("erase_failed", 502);
                     }
                 }
 

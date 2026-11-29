@@ -5,7 +5,7 @@ import { openDb } from "./db";
 import { loadSigningKey } from "./keys";
 import { createLogger } from "./log";
 import { createSecretBox, generateMfaKey } from "./mfa";
-import { createRoutes } from "./routes";
+import { createRoutes, ERROR_CODES } from "./routes";
 
 // Served for people, not part of the API, so not in the spec.
 const UNDOCUMENTED = new Set(["/docs", "/openapi.json"]);
@@ -66,4 +66,14 @@ test("serves the spec as JSON and a Swagger UI page", async () => {
     const page = await get("/docs");
     expect(page.headers.get("content-type")).toContain("text/html");
     expect(await page.text()).toContain("SwaggerUIBundle");
+});
+
+test("the spec's error codes are exactly the ones the service sends", () => {
+    type Schema = { properties: { code: { enum: string[] } } };
+    const { schemas } = (
+        spec as { components: { schemas: { Error: Schema; MfaError: Schema } } }
+    ).components;
+    const sent = [...ERROR_CODES].sort();
+    expect([...schemas.Error.properties.code.enum].sort()).toEqual(sent);
+    expect([...schemas.MfaError.properties.code.enum].sort()).toEqual(sent);
 });
