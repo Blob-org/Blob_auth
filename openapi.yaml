@@ -44,9 +44,11 @@ paths:
                 email:
                   value:
                     error: Invalid email
+                    code: invalid_email
                 password:
                   value:
                     error: Password must be 8-256 characters
+                    code: invalid_password_length
         "409":
           description: The email is already registered.
           content:
@@ -55,6 +57,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Email already registered
+                code: email_taken
         "429":
           $ref: "#/components/responses/TooManyRequests"
 
@@ -94,6 +97,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Invalid email or password
+                code: invalid_credentials
         "429":
           $ref: "#/components/responses/TooManyRequests"
 
@@ -147,9 +151,11 @@ paths:
                 wrongCode:
                   value:
                     error: Invalid code
+                    code: invalid_code
                 restart:
                   value:
                     error: Your sign-in expired. Sign in again.
+                    code: mfa_token_expired
                     restart: true
         "429":
           $ref: "#/components/responses/TooManyRequests"
@@ -313,9 +319,11 @@ paths:
                 notLoggedIn:
                   value:
                     error: Not logged in
+                    code: not_logged_in
                 expired:
                   value:
                     error: Session expired
+                    code: session_expired
 
   /logout:
     post:
@@ -356,6 +364,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Unauthorized
+                code: unauthorized
     delete:
       summary: Delete your account
       description: |
@@ -395,6 +404,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Wrong password
+                code: wrong_password
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -405,6 +415,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Could not erase your data, try again
+                code: erase_failed
 
   /.well-known/jwks.json:
     get:
@@ -472,6 +483,7 @@ components:
             $ref: "#/components/schemas/Error"
           example:
             error: Unauthorized
+            code: unauthorized
     TooManyRequests:
       description: More than 20 requests in a minute from this IP.
       content:
@@ -480,6 +492,7 @@ components:
             $ref: "#/components/schemas/Error"
           example:
             error: Too many requests
+            code: rate_limited
 
   schemas:
     User:
@@ -518,10 +531,31 @@ components:
 
     MfaError:
       type: object
-      required: [error]
+      required: [error, code]
       properties:
         error:
           type: string
+        code:
+          type: string
+          description: Stable identifier for the error. Clients key on this (e.g. to translate it); `error` is English text and may be reworded.
+          enum:
+            - rate_limited
+            - invalid_email
+            - invalid_password_length
+            - email_taken
+            - invalid_credentials
+            - mfa_token_expired
+            - invalid_code
+            - wrong_password
+            - mfa_already_on
+            - mfa_not_on
+            - mfa_setup_required
+            - unauthorized
+            - not_logged_in
+            - session_expired
+            - erase_failed
+            - internal_error
+            - not_found
         restart:
           type: boolean
           description: Present and true when the client must log in again.
@@ -539,7 +573,28 @@ components:
 
     Error:
       type: object
-      required: [error]
+      required: [error, code]
       properties:
         error:
           type: string
+        code:
+          type: string
+          description: Stable identifier for the error. Clients key on this (e.g. to translate it); `error` is English text and may be reworded.
+          enum:
+            - rate_limited
+            - invalid_email
+            - invalid_password_length
+            - email_taken
+            - invalid_credentials
+            - mfa_token_expired
+            - invalid_code
+            - wrong_password
+            - mfa_already_on
+            - mfa_not_on
+            - mfa_setup_required
+            - unauthorized
+            - not_logged_in
+            - session_expired
+            - erase_failed
+            - internal_error
+            - not_found

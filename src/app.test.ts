@@ -769,7 +769,10 @@ test("a TOTP code works once; the previous window still passes", async () => {
     const second = await passwordStep();
     const replay = await codeStep(second.mfaToken, previous);
     expect(replay.status).toBe(401);
-    expect(await replay.json()).toEqual({ error: "Invalid code" });
+    expect(await replay.json()).toEqual({
+        error: "Invalid code",
+        code: "invalid_code",
+    });
 
     expect(
         (await codeStep(second.mfaToken, currentTotpCode(secret))).status,
@@ -975,4 +978,49 @@ test("logs the schema migration at startup, once", async () => {
 
     const again = await setup({ dbPath });
     expect(again.find("database migrated")).toEqual([]);
+});
+
+test("errors carry a stable code next to the English text", async () => {
+    const { base, post } = await setup();
+    const body = async (response: Response | Promise<Response>) =>
+        (await response).json();
+
+    expect(
+        await body(post("/register", { email: "nope", password: "x" })),
+    ).toEqual({
+        error: "Invalid email",
+        code: "invalid_email",
+    });
+    expect(
+        await body(post("/register", { email: "a@b.co", password: "short" })),
+    ).toEqual({
+        error: "Password must be 8-256 characters",
+        code: "invalid_password_length",
+    });
+    await post("/register", credentials);
+    expect(await body(post("/register", credentials))).toEqual({
+        error: "Email already registered",
+        code: "email_taken",
+    });
+    expect(
+        await body(post("/login", { ...credentials, password: "wrong one" })),
+    ).toEqual({
+        error: "Invalid email or password",
+        code: "invalid_credentials",
+    });
+    expect(await body(fetch(`${base}/nowhere`))).toEqual({
+        error: "Not found",
+        code: "not_found",
+    });
+    expect(await body(fetch(`${base}/me`))).toEqual({
+        error: "Unauthorized",
+        code: "unauthorized",
+    });
+    expect(
+        await body(post("/login/mfa", { mfaToken: "x", code: "1" })),
+    ).toEqual({
+        error: "Your sign-in expired. Sign in again.",
+        code: "mfa_token_expired",
+        restart: true,
+    });
 });

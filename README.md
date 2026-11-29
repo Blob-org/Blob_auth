@@ -56,7 +56,7 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 | --- | --- | --- |
 | `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email }`, `409` if the email exists |
 | `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials. With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
-| `POST /login/mfa` | `{ mfaToken, code }` | `200 { accessToken }` and sets the refresh cookie; `401 { error }` for a wrong code (try again) or `401 { error, restart: true }` to start over |
+| `POST /login/mfa` | `{ mfaToken, code }` | `200 { accessToken }` and sets the refresh cookie; `401 { error, code }` for a wrong code (try again) or `401 { error, code, restart: true }` to start over |
 | `POST /mfa/setup` | – (`Authorization: Bearer …`) | `200 { secret, otpauthUrl }`; `409` if MFA is on |
 | `POST /mfa/enable` | `{ code }` (Bearer) | `200 { recoveryCodes }` (shown once); `400` without setup, `401` wrong code |
 | `POST /mfa/disable` | `{ password, code }` (Bearer) | `204`; `401` wrong password or code |
@@ -65,6 +65,8 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 | `GET /me` | – (`Authorization: Bearer …`) | `200 { id, email, mfaEnabled }`, `401` otherwise |
 | `DELETE /me` | `{ password, code? }` (`Authorization: Bearer …`; `code` required with MFA on) | `204` and the cookie is cleared; `401` for a bad token or wrong password; `502` if another service couldn't erase the user's data (nothing was deleted, retry) |
 | `GET /.well-known/jwks.json` | – | `{ keys: [...] }` public keys |
+
+**Errors** are `{ error, code }`. `error` is English text for people reading responses and logs and may be reworded. `code` is stable, so clients key on it: blob_frontend shows it in the user's language. The codes are listed once in `ERRORS` in `src/routes.ts` and as an enum in `openapi.yaml`, and `src/openapi.test.ts` fails if the two differ. Never change a code's meaning; a new kind of failure gets a new code.
 
 **Deleting an account (GDPR right to erasure).** `DELETE /me` first calls every URL in `ERASE_URLS` (comma-separated, default `http://localhost:3000/files`, compose uses `http://blob:3000/files`) with `DELETE` and the user's own access token, so each service erases that user's data. Only when all of them return 2xx are the user and their sessions deleted. Add todos_service's erase endpoint to the list once it exists.
 
