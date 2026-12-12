@@ -12,6 +12,11 @@ import {
     type SecretBox,
 } from "./mfa";
 import { createRateLimiter } from "./rateLimit";
+import {
+    createProxyCheck,
+    lastForwardedIp,
+    type TrustProxy,
+} from "./trustedProxy";
 
 export type AuthConfig = {
     db: Db;
@@ -23,8 +28,9 @@ export type AuthConfig = {
     refreshTtlSeconds: number;
     cookieSecure: boolean;
     rateLimit: { limit: number; windowMs: number };
-    // Only behind a proxy that sets X-Forwarded-For, such as api_gateway.
-    trustProxy: boolean;
+    // Connecting addresses whose X-Forwarded-For is believed, such as
+    // api_gateway. See trustedProxy.ts.
+    trustProxy: TrustProxy;
     // Called with DELETE and the user's own access token before an account
     // is deleted, so other services erase that user's data (GDPR).
     eraseUrls: string[];
@@ -358,13 +364,18 @@ export function createRoutes(config: AuthConfig) {
     }
 
     // Behind the API gateway every request comes from the gateway's address.
-    // With trustProxy, the client is the last X-Forwarded-For entry: the one
-    // the gateway appended, which a client can't forge.
+    // When the connecting address is a trusted proxy, the client is the last
+    // X-Forwarded-For entry: the one the gateway appended, which a client
+    // can't forge. Anyone else's header is ignored, so a client that reaches
+    // this service directly can't pick its own rate-limit key.
+    const isTrustedProxy = createProxyCheck(config.trustProxy);
     function clientIp(request: Request, server: Bun.Server<unknown>) {
-        const forwarded = config.trustProxy
-            ? request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim()
-            : undefined;
-        return forwarded || server.requestIP(request)?.address || "unknown";
+        const socketIp = server.requestIP(request)?.address;
+        const forwarded =
+            socketIp && isTrustedProxy(socketIp)
+                ? lastForwardedIp(request.headers.get("x-forwarded-for"))
+                : undefined;
+        return forwarded || socketIp || "unknown";
     }
 
     return instrumentAll(config.logger, {

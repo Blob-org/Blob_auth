@@ -216,6 +216,27 @@ test("without trustProxy, X-Forwarded-For is ignored", async () => {
     expect((await login("10.0.0.2")).status).toBe(429);
 });
 
+test("X-Forwarded-For from an untrusted address is ignored", async () => {
+    // The test client connects from loopback, which this list leaves out,
+    // like a client reaching auth_service directly instead of via the gateway.
+    const { base } = await setup({
+        rateLimit: { limit: 1, windowMs: 60_000 },
+        trustProxy: "10.0.0.0/8",
+    });
+    const login = (forwardedFor: string) =>
+        fetch(`${base}/login`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Forwarded-For": forwardedFor,
+            },
+            body: JSON.stringify(credentials),
+        });
+
+    expect((await login("10.0.0.1")).status).toBe(401);
+    expect((await login("10.0.0.2")).status).toBe(429);
+});
+
 test("logs startup and an access line per request with the route pattern", async () => {
     const { base, post, find } = await setup();
     expect(find("listening")[0]).toMatchObject({

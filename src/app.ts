@@ -4,6 +4,7 @@ import { loadSigningKey } from "./keys";
 import { createLogger } from "./log";
 import { createSecretBox } from "./mfa";
 import { type AuthConfig, createRoutes, errorBody, instrument } from "./routes";
+import { parseTrustProxy } from "./trustedProxy";
 
 export type ServerOptions = Partial<AuthConfig> & {
     port?: number;
@@ -49,7 +50,7 @@ export async function startServer(options: ServerOptions = {}) {
         refreshTtlSeconds: options.refreshTtlSeconds ?? 14 * 24 * 60 * 60,
         cookieSecure: options.cookieSecure ?? env.COOKIE_SECURE !== "false",
         rateLimit: options.rateLimit ?? { limit: 20, windowMs: 60_000 },
-        trustProxy: options.trustProxy ?? env.TRUST_PROXY === "true",
+        trustProxy: options.trustProxy ?? parseTrustProxy(env.TRUST_PROXY),
         eraseUrls:
             options.eraseUrls ??
             (env.ERASE_URLS ?? "http://localhost:3000/files")
