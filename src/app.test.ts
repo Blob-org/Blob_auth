@@ -1310,7 +1310,7 @@ describe("email verification", () => {
                         links.push(link);
                     },
                 },
-                appUrl: "http://app.test/",
+                appUrl: "http://app.test///",
                 ttlSeconds: 600,
                 resendCooldownSeconds: 60,
             },

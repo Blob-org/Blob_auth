@@ -399,17 +399,22 @@ export function createRoutes(config: AuthConfig) {
         return forwarded || socketIp || "unknown";
     }
 
+    // APP_URL without trailing slashes once, with a loop: CodeQL
+    // flags /\/+$/ as slow on long runs of "/".
+    let appBase = config.emailVerification.appUrl;
+    while (appBase.endsWith("/")) appBase = appBase.slice(0, -1);
+
     // Creates a fresh link (replacing any earlier one) and emails it. A
     // failed send is logged, not thrown: the account exists either way and
     // the user can ask for another email.
     async function sendVerification(user: User, log: Logger) {
-        const { mailer, appUrl, ttlSeconds } = config.emailVerification;
+        const { mailer, ttlSeconds } = config.emailVerification;
         const token = Buffer.from(
             crypto.getRandomValues(new Uint8Array(32)),
         ).toString("base64url");
         // In the fragment, so the token never reaches a server log or a
         // Referer header.
-        const link = `${appUrl.replace(/\/+$/, "")}/verify-email#token=${token}`;
+        const link = `${appBase}/verify-email#token=${token}`;
         try {
             // Inside the try: resend doesn't await this, so a failed write
             // must not become an unhandled rejection.
