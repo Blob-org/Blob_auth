@@ -17,7 +17,11 @@ services:
       # Plain http locally, so the refresh cookie can't require https.
       COOKIE_SECURE: "false"
       # api_gateway forwards the client's address in X-Forwarded-For, so the
-      # login rate limit counts per client instead of per gateway.
+      # login rate limit counts per client instead of per gateway. "true"
+      # trusts private addresses, which includes Docker's bridge address
+      # that connections to the published port can arrive from. Local use
+      # only; in production list the gateway's addresses and don't publish
+      # 4000.
       TRUST_PROXY: "true"
       DB_PATH: /data/auth.sqlite
       # Deleting an account first erases the user's files in Blob_storage.
