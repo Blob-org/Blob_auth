@@ -15,12 +15,12 @@ function verificationEmail(link: string) {
         "",
         link,
         "",
-        "The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and no account is created.",
+        "The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and the sign-up is never confirmed.",
     ].join("\n");
     const href = link.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
     const html = `<p>Confirm your email address to finish creating your account:</p>
 <p><a href="${href}">Confirm email address</a></p>
-<p>The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and no account is created.</p>`;
+<p>The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and the sign-up is never confirmed.</p>`;
     return { subject, text, html };
 }
 
