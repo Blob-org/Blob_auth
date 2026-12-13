@@ -3,6 +3,7 @@ import type { Db, User } from "./db";
 import { docsRoutes } from "./docs";
 import { ALG, type SigningKey } from "./keys";
 import type { LogFields, Logger } from "./log";
+import type { Mailer } from "./mail";
 import {
     generateRecoveryCodes,
     looksLikeRecoveryCode,
@@ -35,6 +36,15 @@ export type AuthConfig = {
     // is deleted, so other services erase that user's data (GDPR).
     eraseUrls: string[];
     logger: Logger;
+    emailVerification: {
+        mailer: Mailer;
+        // The frontend's address; links go to <appUrl>/verify-email.
+        appUrl: string;
+        // How long a link works.
+        ttlSeconds: number;
+        // Minimum time between two emails to the same user.
+        resendCooldownSeconds: number;
+    };
     mfa: {
         box: SecretBox;
         // Shown as the account's name in authenticator apps.
@@ -65,7 +75,14 @@ const REFRESH_COOKIE = "refresh_token";
 // Only /login/mfa accepts it: authenticate() and the other services check
 // for their own audience.
 const MFA_AUDIENCE = "mfa";
-const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Verification emails per sign-up, the first one included, so resend can't
+// be used to flood someone's inbox.
+const MAX_VERIFICATION_EMAILS = 5;
+// A plain address (RFC 5322 addr-spec, ASCII): no display names, angle
+// brackets, quotes or lists, which a mail provider could deliver to another
+// mailbox than the one stored.
+const emailPattern =
+    /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
 const requestIdPattern = /^[A-Za-z0-9._-]{1,128}$/;
 
 // Compared against when the email is unknown, so a failed login takes the same
@@ -100,6 +117,10 @@ const ERRORS = {
     unauthorized: "Unauthorized",
     not_logged_in: "Not logged in",
     session_expired: "Session expired",
+    email_not_verified: "Confirm your email address first",
+    verification_expired:
+        "This sign-up wasn't confirmed in time. Sign up again with the same address",
+    invalid_verification_link: "This link is invalid or has expired",
     erase_failed: "Could not erase your data, try again",
     internal_error: "Internal server error",
     not_found: "Not found",
@@ -378,6 +399,39 @@ export function createRoutes(config: AuthConfig) {
         return forwarded || socketIp || "unknown";
     }
 
+    // Creates a fresh link (replacing any earlier one) and emails it. A
+    // failed send is logged, not thrown: the account exists either way and
+    // the user can ask for another email.
+    async function sendVerification(user: User, log: Logger) {
+        const { mailer, appUrl, ttlSeconds } = config.emailVerification;
+        const token = Buffer.from(
+            crypto.getRandomValues(new Uint8Array(32)),
+        ).toString("base64url");
+        // In the fragment, so the token never reaches a server log or a
+        // Referer header.
+        const link = `${appUrl.replace(/\/+$/, "")}/verify-email#token=${token}`;
+        try {
+            // Inside the try: resend doesn't await this, so a failed write
+            // must not become an unhandled rejection.
+            // Every link, resent ones too, ends when the account's first
+            // one does, so resending can't hold an address for longer.
+            db.setEmailVerification(
+                user.id,
+                sha256(token),
+                user.created_at + ttlSeconds * 1000,
+            );
+            await mailer.sendVerification(user.email, link);
+            log.info("verification email sent", { userId: user.id });
+            return true;
+        } catch (error) {
+            log.error("verification email failed", {
+                userId: user.id,
+                error: String(error),
+            });
+            return false;
+        }
+    }
+
     return instrumentAll(config.logger, {
         ...docsRoutes,
 
@@ -406,6 +460,19 @@ export function createRoutes(config: AuthConfig) {
                     reject("invalid_password");
                     return fail("invalid_password_length", 400);
                 }
+                // An account nobody confirmed within the link's lifetime
+                // doesn't hold the address any longer, so someone who signs
+                // up with another person's email can't block them for good.
+                if (
+                    db.deleteUnverifiedUser(
+                        email,
+                        Date.now() - config.emailVerification.ttlSeconds * 1000,
+                    )
+                ) {
+                    log.info("stale unverified account removed", {
+                        email: maskEmail(email),
+                    });
+                }
                 if (db.findUserByEmail(email)) {
                     reject("duplicate");
                     return fail("email_taken", 409);
@@ -416,7 +483,18 @@ export function createRoutes(config: AuthConfig) {
                     await Bun.password.hash(password),
                 );
                 log.info("user registered", { userId: user.id });
-                return json({ id: user.id, email: user.email }, 201);
+                // No sign-in until the address is confirmed, so the storage
+                // quota can't be multiplied with made-up addresses.
+                const emailSent = await sendVerification(user, log);
+                return json(
+                    {
+                        id: user.id,
+                        email: user.email,
+                        verificationRequired: true,
+                        emailSent,
+                    },
+                    201,
+                );
             },
         },
 
@@ -446,6 +524,24 @@ export function createRoutes(config: AuthConfig) {
                 }
 
                 ctx.userId = user.id;
+                // Only after the password check, so this doesn't tell anyone
+                // which addresses have accounts.
+                if (user.email_verified_at === null) {
+                    // Past the link's lifetime a resend won't be sent, so
+                    // say to sign up again instead.
+                    const reason =
+                        Date.now() >=
+                        user.created_at +
+                            config.emailVerification.ttlSeconds * 1000
+                            ? "verification_expired"
+                            : "email_not_verified";
+                    ctx.log.info("login refused", {
+                        reason,
+                        userId: user.id,
+                        clientIp: ip,
+                    });
+                    return fail(reason, 403);
+                }
                 if (user.totp_enabled_at) {
                     // Password is right; no session until the code is too.
                     ctx.log.info("mfa challenge issued", {
@@ -536,6 +632,90 @@ export function createRoutes(config: AuthConfig) {
                 return json({
                     accessToken: await signAccessToken(user.id, true),
                 });
+            },
+        },
+
+        "/verify-email": {
+            OPTIONS: preflight,
+            POST: async (request, server, ctx) => {
+                const ip = clientIp(request, server);
+                if (!allow(ip)) {
+                    ctx.log.warn("verify email rate limited", { clientIp: ip });
+                    return fail("rate_limited", 429);
+                }
+                const token = field(await readBody(request), "token");
+                // Real tokens are 43 characters.
+                const userId =
+                    token && token.length <= 64
+                        ? db.verifyEmail(sha256(token))
+                        : null;
+                if (!userId) {
+                    ctx.log.info("email verification failed", {
+                        clientIp: ip,
+                    });
+                    return fail("invalid_verification_link", 400);
+                }
+                ctx.userId = userId;
+                ctx.log.info("email verified", { userId });
+                return json({ verified: true });
+            },
+        },
+
+        "/verify-email/resend": {
+            OPTIONS: preflight,
+            POST: async (request, server, ctx) => {
+                const ip = clientIp(request, server);
+                if (!allow(ip)) {
+                    ctx.log.warn("resend rate limited", { clientIp: ip });
+                    return fail("rate_limited", 429);
+                }
+                const email = field(await readBody(request), "email")
+                    .trim()
+                    .toLowerCase();
+                // Same answer whether or not the account exists or is
+                // verified, so this can't be used to find accounts.
+                const accepted = () => json({ accepted: true }, 202);
+                const user =
+                    email.length <= 254 && emailPattern.test(email)
+                        ? db.findUserByEmail(email)
+                        : null;
+                if (!user || user.email_verified_at !== null) {
+                    ctx.log.info("resend skipped", {
+                        email: maskEmail(email),
+                        reason: user ? "already_verified" : "unknown_email",
+                    });
+                    return accepted();
+                }
+                ctx.userId = user.id;
+                if (
+                    Date.now() >=
+                    user.created_at + config.emailVerification.ttlSeconds * 1000
+                ) {
+                    // Too late for a link: signing up again starts over.
+                    ctx.log.info("resend skipped", {
+                        userId: user.id,
+                        reason: "expired",
+                    });
+                    return accepted();
+                }
+                const sent = db.emailVerificationSent(user.id);
+                const cooldown =
+                    config.emailVerification.resendCooldownSeconds * 1000;
+                const reason = !sent
+                    ? null
+                    : sent.sends >= MAX_VERIFICATION_EMAILS
+                      ? "limit"
+                      : Date.now() - sent.sentAt < cooldown
+                        ? "cooldown"
+                        : null;
+                if (reason) {
+                    ctx.log.info("resend skipped", { userId: user.id, reason });
+                    return accepted();
+                }
+                // Not awaited, so an unconfirmed account answers as fast as
+                // an unknown address. sendVerification logs its own errors.
+                void sendVerification(user, ctx.log);
+                return accepted();
             },
         },
 

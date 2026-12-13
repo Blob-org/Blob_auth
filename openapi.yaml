@@ -23,17 +23,24 @@ paths:
   /register:
     post:
       summary: Create an account
+      description: |
+        Creates the account and emails a link to confirm the address
+        (`<APP_URL>/verify-email#token=…`, valid 24 hours). The account can't
+        sign in until the link is used with `POST /verify-email`.
       operationId: register
       security: []
       requestBody:
         $ref: "#/components/requestBodies/Credentials"
       responses:
         "201":
-          description: Account created.
+          description: |
+            Account created. `emailSent` is false when the mail provider
+            failed; the user can ask for another email with
+            `POST /verify-email/resend`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/User"
+                $ref: "#/components/schemas/Registered"
         "400":
           description: The email is invalid, or the password isn't 8–256 characters.
           content:
@@ -98,6 +105,100 @@ paths:
               example:
                 error: Invalid email or password
                 code: invalid_credentials
+        "403":
+          description: |
+            The password is right, but the email address hasn't been
+            confirmed yet (`email_not_verified`), or the sign-up's 24 hours
+            to confirm it have passed (`verification_expired`: sign up again
+            with the same address). Only answered after the password check,
+            so it doesn't reveal which addresses have accounts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: Confirm your email address first
+                code: email_not_verified
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /verify-email:
+    post:
+      summary: Confirm an email address
+      description: |
+        Uses the token from the link in the verification email. A link
+        works once, and only the latest one sent to a user works.
+      operationId: verifyEmail
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  description: The `token` from the link's fragment.
+      responses:
+        "200":
+          description: Confirmed. The user can now sign in.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verified]
+                properties:
+                  verified:
+                    type: boolean
+                    const: true
+        "400":
+          description: Unknown, already used, replaced or expired token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: This link is invalid or has expired
+                code: invalid_verification_link
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /verify-email/resend:
+    post:
+      summary: Send the verification email again
+      description: |
+        Always answers `202`, whether or not the address has an account or
+        is already confirmed, so it can't be used to find accounts. Sends a
+        new link (replacing the old one) only to an unconfirmed account within
+        24 hours of sign-up, at most once a minute and 5 emails per sign-up.
+        Every link expires 24 hours after sign-up.
+      operationId: resendVerification
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        "202":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted:
+                    type: boolean
+                    const: true
         "429":
           $ref: "#/components/responses/TooManyRequests"
 
@@ -506,6 +607,24 @@ components:
           type: string
           format: email
 
+    Registered:
+      type: object
+      required: [id, email, verificationRequired, emailSent]
+      properties:
+        id:
+          type: string
+          description: Becomes the `sub` claim of access tokens.
+        email:
+          type: string
+          format: email
+        verificationRequired:
+          type: boolean
+          const: true
+          description: The account can't sign in until the email is confirmed.
+        emailSent:
+          type: boolean
+          description: False when the mail provider failed.
+
     AccessToken:
       type: object
       required: [accessToken]
@@ -553,6 +672,9 @@ components:
             - unauthorized
             - not_logged_in
             - session_expired
+            - email_not_verified
+            - verification_expired
+            - invalid_verification_link
             - erase_failed
             - internal_error
             - not_found
@@ -595,6 +717,9 @@ components:
             - unauthorized
             - not_logged_in
             - session_expired
+            - email_not_verified
+            - verification_expired
+            - invalid_verification_link
             - erase_failed
             - internal_error
             - not_found

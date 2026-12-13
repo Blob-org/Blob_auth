@@ -79,20 +79,23 @@ test("a database from before MFA is adopted at 1 and upgraded, keeping its data"
     legacyDb(path);
 
     const db = openDb(path);
-    expect(db.migrated).toEqual({ from: 1, to: 2 });
+    expect(db.migrated).toEqual({ from: 1, to: MIGRATIONS.length });
     expect(db.findUserByEmail("old@example.com")).toMatchObject({
         id: "u1",
         totp_secret: null,
+        // Existing accounts count as verified, from when they were made.
+        email_verified_at: 1,
     });
     db.close();
 });
 
-test("a database from the MFA release is adopted at 2 without changes", () => {
+test("a database from the MFA release is adopted at 2 and upgraded", () => {
     const path = tempPath();
     legacyDb(path, { withMfa: true });
 
     const db = openDb(path);
-    expect(db.migrated).toEqual({ from: 2, to: 2 });
+    expect(db.migrated).toEqual({ from: 2, to: MIGRATIONS.length });
+    expect(db.findUserByEmail("old@example.com")?.email_verified_at).toBe(1);
     expect(db.findUserByEmail("old@example.com")?.id).toBe("u1");
     db.close();
 });

@@ -19,5 +19,8 @@ COPY scripts/reset-mfa.ts ./scripts/
 RUN mkdir /data && chown bun:bun /data
 
 USER bun
+# Makes MAIL_TRANSPORT required, so a deploy can't fall back to writing
+# verification links to the log. compose.yaml sets it to log for local use.
+ENV NODE_ENV=production
 EXPOSE 4000
 CMD ["bun", "src/app.ts"]

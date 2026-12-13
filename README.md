@@ -54,8 +54,10 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 
 | Method & path | Body | Response |
 | --- | --- | --- |
-| `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email }`, `409` if the email exists |
-| `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials. With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
+| `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email, verificationRequired: true, emailSent }` and emails a confirmation link, `409` if the email exists |
+| `POST /verify-email` | `{ token }` (from the link) | `200 { verified: true }`; `400` for an unknown, used, replaced or expired link |
+| `POST /verify-email/resend` | `{ email }` | Always `202 { accepted: true }`; sends a new link only to an unconfirmed account within 24 hours of sign-up, at most once a minute and 5 emails per sign-up |
+| `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials, `403 email_not_verified` when the password is right but the email isn't confirmed yet, `403 verification_expired` when the 24 hours to confirm it have passed (sign up again). With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
 | `POST /login/mfa` | `{ mfaToken, code }` | `200 { accessToken }` and sets the refresh cookie; `401 { error, code }` for a wrong code (try again) or `401 { error, code, restart: true }` to start over |
 | `POST /mfa/setup` | – (`Authorization: Bearer …`) | `200 { secret, otpauthUrl }`; `409` if MFA is on |
 | `POST /mfa/enable` | `{ code }` (Bearer) | `200 { recoveryCodes }` (shown once); `400` without setup, `401` wrong code |
@@ -70,6 +72,17 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 
 **Deleting an account (GDPR right to erasure).** `DELETE /me` first calls every URL in `ERASE_URLS` (comma-separated, default `http://localhost:3000/files`, compose uses `http://blob:3000/files`) with `DELETE` and the user's own access token, so each service erases that user's data. Only when all of them return 2xx are the user and their sessions deleted. Add todos_service's erase endpoint to the list once it exists.
 
+**Email verification.** A new account can't sign in until its address is confirmed, so the storage quota can't be multiplied with made-up addresses. `POST /register` emails a link to `<APP_URL>/verify-email#token=…` (the token is in the fragment, so it never reaches a server log or a `Referer` header). The frontend posts the token to `POST /verify-email`. A link works once and a resend replaces it. Every link, resent ones too, expires 24 hours after sign-up; after that, signing up again with the same address starts over, so nobody can hold someone else's address by resending. Only its SHA-256 is stored. `POST /login` answers `403 email_not_verified` only after the password check, so it reveals no more than before. Accounts that existed before this feature count as confirmed.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MAIL_TRANSPORT` | `log` | `ses` sends with Amazon SES (API v2). `log` writes the email, link included, to the log instead: local development and the e2e suite only. With `NODE_ENV=production` (set in the Docker image) it must be set explicitly, or the service won't start. |
+| `MAIL_FROM` | – | Sender, e.g. `Blob storage <no-reply@example.com>`. Required with `ses`; the address or its domain must be a verified SES identity. |
+| `SES_REGION` | `AWS_REGION` | Region of the SES identity; with `ses`, one of the two is required. Credentials come from the usual AWS sources (environment, profile, task role) and need `ses:SendEmail` on that identity. |
+| `APP_URL` | `http://localhost:5173` | The frontend's address, used in links. |
+
+New SES accounts are in the sandbox and can only send to verified addresses: request production access before real sign-ups.
+
 **Multi-factor authentication (optional per user).** TOTP codes from any authenticator app (SHA-1, 6 digits, 30 s; the previous and next 30 s also pass), with 10 one-time recovery codes as a fallback.
 
 1. `POST /mfa/setup` returns a secret and an `otpauth://` link for a QR code.
@@ -79,11 +92,14 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 
 TOTP secrets are stored encrypted with AES-256-GCM, and recovery codes as HMAC-SHA-256, both with keys derived from `MFA_ENCRYPTION_KEY`. Losing that key locks every MFA user out until an admin resets them. If a user loses their phone and their recovery codes, check it's really them, then run `bun run reset-mfa <email>` (in Docker: `docker compose exec auth bun run reset-mfa <email>`). It turns MFA off and signs them out everywhere.
 
-`/register`, `/login`, `/login/mfa`, `/mfa/enable`, `/mfa/disable` and `DELETE /me` are rate limited to 20 requests per minute per IP. Behind api_gateway every request comes from the gateway's address, so set `TRUST_PROXY` there: the client IP is then the last `X-Forwarded-For` entry, the one the gateway appended. `X-Forwarded-For` is only believed when the connecting address is trusted: `true` trusts loopback and private addresses (127/8, 10/8, 172.16/12, 192.168/16, ::1, fc00::/7; compose sets this), and a comma-separated list of addresses and CIDR ranges, such as `10.0.1.20,172.18.0.0/16`, trusts only those (use the gateway's addresses in production). From anyone else the header is ignored, so a client that reaches this service directly can't pick its own IP. A malformed value stops startup. The browser must call the API with `credentials: "include"` so the refresh cookie is sent; CORS allows only `CORS_ORIGIN`.
+`/register`, `/login`, `/login/mfa`, `/verify-email`, `/verify-email/resend`, `/mfa/enable`, `/mfa/disable` and `DELETE /me` are rate limited to 20 requests per minute per IP. Behind api_gateway every request comes from the gateway's address, so set `TRUST_PROXY` there: the client IP is then the last `X-Forwarded-For` entry, the one the gateway appended. `X-Forwarded-For` is only believed when the connecting address is trusted: `true` trusts loopback and private addresses (127/8, 10/8, 172.16/12, 192.168/16, ::1, fc00::/7; compose sets this), and a comma-separated list of addresses and CIDR ranges, such as `10.0.1.20,172.18.0.0/16`, trusts only those (use the gateway's addresses in production). From anyone else the header is ignored, so a client that reaches this service directly can't pick its own IP. A malformed value stops startup. The browser must call the API with `credentials: "include"` so the refresh cookie is sent; CORS allows only `CORS_ORIGIN`.
 
 ```bash
 curl -X POST localhost:4000/register -H 'content-type: application/json' \
   -d '{"email":"me@example.com","password":"password123"}'
+# With MAIL_TRANSPORT=log the link is in the log ("email not sent"); post its token:
+curl -X POST localhost:4000/verify-email -H 'content-type: application/json' \
+  -d '{"token":"<token from the link>"}'
 curl -i -X POST localhost:4000/login -H 'content-type: application/json' \
   -d '{"email":"me@example.com","password":"password123"}'
 ```
@@ -107,9 +123,10 @@ const { payload } = await jwtVerify(token, jwks, {
 | --- | --- |
 | `src/app.ts` | `startServer(options)`: reads config from options or env and starts `Bun.serve()`. |
 | `src/routes.ts` | All routes, token signing, cookies, CORS. |
-| `src/db.ts` | `bun:sqlite` queries (`users`, `refresh_tokens`, `recovery_codes`). Opening the database runs the migrations. |
+| `src/db.ts` | `bun:sqlite` queries (`users`, `refresh_tokens`, `recovery_codes`, `email_verifications`). Opening the database runs the migrations. |
 | `src/migrate.ts`, `src/migrations/*.sql` | Versioned schema changes, see [Database migrations](#database-migrations). |
 | `src/mfa.ts` | TOTP checking, recovery codes, and encryption of TOTP secrets. |
+| `src/mail.ts` | Verification emails: Amazon SES, or the log for local use (`MAIL_TRANSPORT`). |
 | `src/keys.ts` | Loads the private JWK and derives the public JWK. |
 | `openapi.yaml`, `src/docs.ts` | OpenAPI spec and the `/docs` + `/openapi.json` routes. `src/openapi.test.ts` fails if a route is added or removed without updating the spec. |
 | `src/log.ts` | JSON line logger (see [Logging](#logging)). |
@@ -153,6 +170,14 @@ Always present: `time` (ISO 8601), `level`, `service` (`"auth"`), `message`. Lin
 | `database migrated` | info | `from`, `to`: schema versions, only when migrations ran |
 | `request` | info | Access log, one per request: `method`, `route` (the route pattern, `unmatched` for 404s), `status`, `ms`, and `userId` when the request was authenticated |
 | `user registered` | info | `userId` |
+| `verification email sent` | info | `userId` |
+| `verification email failed` | error | `userId`, `error`: the mail provider refused or was unreachable; the account exists and the user can ask for a resend |
+| `email not sent (MAIL_TRANSPORT=log)` | warn | `to`, `link`: local use only, the link is a credential |
+| `email verified` | info | `userId` |
+| `email verification failed` | info | `clientIp`: an unknown, used or expired link |
+| `resend skipped` | info | `reason` (`unknown_email`, `already_verified`, `cooldown`, `limit`, `expired`), `email` (masked) or `userId` |
+| `stale unverified account removed` | info | `email` (masked): an unconfirmed sign-up past its link's lifetime gave up the address |
+| `login refused` | info | `reason` (`email_not_verified`, `verification_expired`), `userId`, `clientIp`: the password was right |
 | `register rejected` | warn | `reason` (`invalid_email`, `invalid_password`, `duplicate`, `rate_limited`), `email` (masked) or `clientIp` |
 | `login succeeded` | info | `userId`, `clientIp`, and `mfa` (`totp` or `recovery`) after the code step |
 | `mfa challenge issued` | info | `userId`, `clientIp`: the password was right and a code is needed |
