@@ -54,10 +54,10 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 
 | Method & path | Body | Response |
 | --- | --- | --- |
-| `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email, verificationRequired: true, emailSent }` and emails a confirmation link, `409` if the email exists |
+| `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email, verificationRequired: true, emailSent }` and emails a confirmation link, `400 password_breached` if the password appears in a known data breach, `409` if the email exists |
 | `POST /verify-email` | `{ token }` (from the link) | `200 { verified: true }`; `400` for an unknown, used, replaced or expired link |
 | `POST /verify-email/resend` | `{ email }` | Always `202 { accepted: true }`; sends a new link only to an unconfirmed account within 24 hours of sign-up, at most once a minute and 5 emails per sign-up |
-| `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials, `403 email_not_verified` when the password is right but the email isn't confirmed yet, `403 verification_expired` when the 24 hours to confirm it have passed (sign up again). With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
+| `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials, `403 email_not_verified` when the password is right but the email isn't confirmed yet, `403 verification_expired` when the 24 hours to confirm it have passed (sign up again), `429 login_backoff` (with `Retry-After` and `retryAfterSeconds`) after too many wrong passwords for this address. With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
 | `POST /login/mfa` | `{ mfaToken, code }` | `200 { accessToken }` and sets the refresh cookie; `401 { error, code }` for a wrong code (try again) or `401 { error, code, restart: true }` to start over |
 | `POST /mfa/setup` | – (`Authorization: Bearer …`) | `200 { secret, otpauthUrl }`; `409` if MFA is on |
 | `POST /mfa/enable` | `{ code }` (Bearer) | `200 { recoveryCodes }` (shown once); `400` without setup, `401` wrong code |
@@ -91,6 +91,10 @@ New SES accounts are in the sandbox and can only send to verified addresses: req
 4. Each TOTP code works once (the last accepted 30 s step is stored), and so does each recovery code.
 
 TOTP secrets are stored encrypted with AES-256-GCM, and recovery codes as HMAC-SHA-256, both with keys derived from `MFA_ENCRYPTION_KEY`. Losing that key locks every MFA user out until an admin resets them. If a user loses their phone and their recovery codes, check it's really them, then run `bun run reset-mfa <email>` (in Docker: `docker compose exec auth bun run reset-mfa <email>`). It turns MFA off and signs them out everywhere.
+
+**Guessing passwords.** On top of the per-IP limit below, sign-in is slowed down per email address, so many IPs taking turns can't guess one account's password. After 5 wrong passwords in a row for an address, `POST /login` answers `429 login_backoff` for 30 seconds, without checking the password; each further wrong password doubles that, up to 15 minutes. The right password clears the count, and a streak with no wrong password for an hour starts over. The count is in SQLite, so it survives restarts, and unknown addresses are counted the same way, so a lock reveals nothing about which accounts exist. Someone who knows your address can keep it locked for up to 15 minutes at a time, but can't guess faster than that.
+
+**Breached passwords.** `POST /register` refuses a password that appears in a known data breach (`400 password_breached`), using the [Have I Been Pwned range API](https://haveibeenpwned.com/API/v3#PwnedPasswords): only the first 5 characters of the password's SHA-1 leave the service, with padding. If the API doesn't answer within 2 seconds, sign-up goes ahead and the log says so. `PWNED_PASSWORDS=off` turns the check off, e.g. without internet access.
 
 `/register`, `/login`, `/login/mfa`, `/verify-email`, `/verify-email/resend`, `/mfa/enable`, `/mfa/disable` and `DELETE /me` are rate limited to 20 requests per minute per IP. Behind api_gateway every request comes from the gateway's address, so set `TRUST_PROXY` there: the client IP is then the last `X-Forwarded-For` entry, the one the gateway appended. `X-Forwarded-For` is only believed when the connecting address is trusted: `true` trusts loopback and private addresses (127/8, 10/8, 172.16/12, 192.168/16, ::1, fc00::/7; compose sets this), and a comma-separated list of addresses and CIDR ranges, such as `10.0.1.20,172.18.0.0/16`, trusts only those (use the gateway's addresses in production). From anyone else the header is ignored, so a client that reaches this service directly can't pick its own IP. A malformed value stops startup. The browser must call the API with `credentials: "include"` so the refresh cookie is sent; CORS allows only `CORS_ORIGIN`.
 
@@ -127,6 +131,7 @@ const { payload } = await jwtVerify(token, jwks, {
 | `src/migrate.ts`, `src/migrations/*.sql` | Versioned schema changes, see [Database migrations](#database-migrations). |
 | `src/mfa.ts` | TOTP checking, recovery codes, and encryption of TOTP secrets. |
 | `src/mail.ts` | Verification emails: Amazon SES, or the log for local use (`MAIL_TRANSPORT`). |
+| `src/pwned.ts` | Breached-password check at sign-up (Have I Been Pwned range API, `PWNED_PASSWORDS`). |
 | `src/keys.ts` | Loads the private JWK and derives the public JWK. |
 | `openapi.yaml`, `src/docs.ts` | OpenAPI spec and the `/docs` + `/openapi.json` routes. `src/openapi.test.ts` fails if a route is added or removed without updating the spec. |
 | `src/log.ts` | JSON line logger (see [Logging](#logging)). |
@@ -178,7 +183,7 @@ Always present: `time` (ISO 8601), `level`, `service` (`"auth"`), `message`. Lin
 | `resend skipped` | info | `reason` (`unknown_email`, `already_verified`, `cooldown`, `limit`, `expired`), `email` (masked) or `userId` |
 | `stale unverified account removed` | info | `email` (masked): an unconfirmed sign-up past its link's lifetime gave up the address |
 | `login refused` | info | `reason` (`email_not_verified`, `verification_expired`), `userId`, `clientIp`: the password was right |
-| `register rejected` | warn | `reason` (`invalid_email`, `invalid_password`, `duplicate`, `rate_limited`), `email` (masked) or `clientIp` |
+| `register rejected` | warn | `reason` (`invalid_email`, `invalid_password`, `password_breached`, `duplicate`, `rate_limited`), `email` (masked) or `clientIp` |
 | `login succeeded` | info | `userId`, `clientIp`, and `mfa` (`totp` or `recovery`) after the code step |
 | `mfa challenge issued` | info | `userId`, `clientIp`: the password was right and a code is needed |
 | `mfa failed` | warn | `reason` (`wrong_code`, `expired_token`, `invalid_token`, `too_many_attempts`), `clientIp`, `userId` when known, `during` (`enable` or `disable`) outside login |
@@ -187,7 +192,9 @@ Always present: `time` (ISO 8601), `level`, `service` (`"auth"`), `message`. Lin
 | `mfa setup started` / `mfa enabled` / `mfa disabled` | info | `userId` |
 | `mfa disable rejected` | warn | `reason` (`wrong_password`), `userId` |
 | `mfa reset by admin` | warn | `userId` (from `bun run reset-mfa`) |
-| `login failed` | warn | `email` (masked), `clientIp`, `reason` (`unknown_email` or `wrong_password`; the client always gets the same 401) |
+| `login failed` | warn | `email` (masked), `clientIp`, `reason` (`unknown_email` or `wrong_password`; the client always gets the same 401), `failures` in a row for this address, `lockedForSeconds` once it locks |
+| `login locked` | warn | `email` (masked), `clientIp`, `retryAfterSeconds`: a sign-in refused by the per-account backoff |
+| `breached password check unavailable` | warn | `error`: Have I Been Pwned didn't answer in 2 s; sign-up went ahead without the check |
 | `login rate limited` | warn | `clientIp` |
 | `token refreshed` | debug | `userId` |
 | `refresh token reuse detected` | warn | `userId`; all of that user's sessions were revoked |
@@ -249,5 +256,5 @@ A tag with a suffix such as `v1.1.0-beta.1` becomes a pre-release.
 
 ## Known limitations
 
-- The rate limiter and the count of wrong MFA codes per `mfaToken` are in memory: it resets on restart and isn't shared between instances.
+- The per-IP rate limiter and the count of wrong MFA codes per `mfaToken` are in memory: they reset on restart and aren't shared between instances. The per-account login backoff is in SQLite.
 - Only one signing key at a time. To rotate, the JWKS would need to serve the old and new public keys for one access-token lifetime.

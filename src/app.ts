@@ -4,6 +4,7 @@ import { loadSigningKey } from "./keys";
 import { createLogger } from "./log";
 import { mailerFromEnv } from "./mail";
 import { createSecretBox } from "./mfa";
+import { passwordCheckFromEnv } from "./pwned";
 import { type AuthConfig, createRoutes, errorBody, instrument } from "./routes";
 import { parseTrustProxy } from "./trustedProxy";
 
@@ -66,6 +67,16 @@ export async function startServer(options: ServerOptions = {}) {
             ttlSeconds: 24 * 60 * 60,
             resendCooldownSeconds: 60,
         },
+        loginBackoff: options.loginBackoff ?? {
+            threshold: 5,
+            baseSeconds: 30,
+            maxSeconds: 15 * 60,
+            resetSeconds: 60 * 60,
+        },
+        passwordCheck:
+            options.passwordCheck !== undefined
+                ? options.passwordCheck
+                : passwordCheckFromEnv(env, logger),
         mfa: options.mfa ?? {
             box: await createSecretBox(mfaKey ?? ""),
             issuer: env.MFA_ISSUER ?? "Blob storage",
