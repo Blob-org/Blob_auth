@@ -23,6 +23,12 @@ const routes = createRoutes({
     rateLimit: { limit: 20, windowMs: 60_000 },
     trustProxy: false,
     eraseUrls: [],
+    emailVerification: {
+        mailer: { sendVerification: async () => {} },
+        appUrl: "http://app.test",
+        ttlSeconds: 60,
+        resendCooldownSeconds: 60,
+    },
     logger: createLogger({ service: "auth", write: () => {} }),
     mfa: {
         box: await createSecretBox(generateMfaKey()),

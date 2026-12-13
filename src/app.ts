@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { openDb } from "./db";
 import { loadSigningKey } from "./keys";
 import { createLogger } from "./log";
+import { mailerFromEnv } from "./mail";
 import { createSecretBox } from "./mfa";
 import { type AuthConfig, createRoutes, errorBody, instrument } from "./routes";
 import { parseTrustProxy } from "./trustedProxy";
@@ -31,6 +32,7 @@ export async function startServer(options: ServerOptions = {}) {
     }
 
     const port = options.port ?? Number(env.PORT ?? 4000);
+    const logger = options.logger ?? createLogger({ service: "auth" });
     const config: AuthConfig = {
         db:
             options.db ??
@@ -57,7 +59,13 @@ export async function startServer(options: ServerOptions = {}) {
                 .split(",")
                 .map((url) => url.trim())
                 .filter(Boolean),
-        logger: options.logger ?? createLogger({ service: "auth" }),
+        logger,
+        emailVerification: options.emailVerification ?? {
+            mailer: mailerFromEnv(env, logger),
+            appUrl: env.APP_URL || "http://localhost:5173",
+            ttlSeconds: 24 * 60 * 60,
+            resendCooldownSeconds: 60,
+        },
         mfa: options.mfa ?? {
             box: await createSecretBox(mfaKey ?? ""),
             issuer: env.MFA_ISSUER ?? "Blob storage",

@@ -25,6 +25,7 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@aws-sdk/client-sesv2": "^3.1189.0",
     "jose": "^6.2.12",
     "otpauth": "9.6.0"
   }

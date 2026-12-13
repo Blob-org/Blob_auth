@@ -1,0 +1,93 @@
+import { expect, test } from "bun:test";
+import type { SendEmailCommand } from "@aws-sdk/client-sesv2";
+import { createLogger } from "./log";
+import { createLogMailer, createSesMailer, mailerFromEnv } from "./mail";
+
+const quiet = createLogger({ service: "auth", write: () => {} });
+
+test("the SES mailer sends a text and HTML email with the link", async () => {
+    const commands: SendEmailCommand[] = [];
+    const mailer = createSesMailer({
+        from: "Blob storage <no-reply@example.com>",
+        client: {
+            send: (async (command: SendEmailCommand) => {
+                commands.push(command);
+                return {};
+            }) as never,
+        },
+    });
+
+    await mailer.sendVerification(
+        "user@example.com",
+        "https://app.example.com/verify-email#token=abc&x=1",
+    );
+
+    const input = commands[0]?.input;
+    expect(input?.FromEmailAddress).toBe("Blob storage <no-reply@example.com>");
+    expect(input?.Destination?.ToAddresses).toEqual(["user@example.com"]);
+    const body = input?.Content?.Simple?.Body;
+    expect(body?.Text?.Data).toContain(
+        "https://app.example.com/verify-email#token=abc&x=1",
+    );
+    // Escaped inside the href.
+    expect(body?.Html?.Data).toContain(
+        'href="https://app.example.com/verify-email#token=abc&amp;x=1"',
+    );
+});
+
+test("the log mailer writes the link to the log instead", async () => {
+    const lines: string[] = [];
+    const mailer = createLogMailer(
+        createLogger({ service: "auth", write: (line) => lines.push(line) }),
+    );
+    await mailer.sendVerification("user@example.com", "http://x/#token=t");
+    expect(JSON.parse(lines[0] ?? "{}")).toMatchObject({
+        level: "warn",
+        to: "user@example.com",
+        link: "http://x/#token=t",
+    });
+});
+
+test("MAIL_TRANSPORT picks the mailer and refuses bad settings", () => {
+    expect(mailerFromEnv({}, quiet)).toBeDefined();
+    expect(
+        mailerFromEnv(
+            {
+                MAIL_TRANSPORT: "SES",
+                MAIL_FROM: "a@example.com",
+                AWS_REGION: "eu-central-1",
+            },
+            quiet,
+        ),
+    ).toBeDefined();
+    expect(() => mailerFromEnv({ MAIL_TRANSPORT: "ses" }, quiet)).toThrow(
+        /MAIL_FROM/,
+    );
+    expect(() =>
+        mailerFromEnv(
+            { MAIL_TRANSPORT: "ses", MAIL_FROM: "a@example.com" },
+            quiet,
+        ),
+    ).toThrow(/REGION/);
+    // An empty SES_REGION (as in .env.example) falls back to AWS_REGION.
+    expect(
+        mailerFromEnv(
+            {
+                MAIL_TRANSPORT: "ses",
+                MAIL_FROM: "a@example.com",
+                SES_REGION: "",
+                AWS_REGION: "eu-central-1",
+            },
+            quiet,
+        ),
+    ).toBeDefined();
+    expect(() => mailerFromEnv({ NODE_ENV: "production" }, quiet)).toThrow(
+        /MAIL_TRANSPORT/,
+    );
+    expect(
+        mailerFromEnv({ NODE_ENV: "production", MAIL_TRANSPORT: "log" }, quiet),
+    ).toBeDefined();
+    expect(() => mailerFromEnv({ MAIL_TRANSPORT: "smtp" }, quiet)).toThrow(
+        /"ses" or "log"/,
+    );
+});

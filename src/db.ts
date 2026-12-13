@@ -10,6 +10,10 @@ export type User = {
     totp_enabled_at: number | null;
     // The last 30-second TOTP step accepted, so a code can't be used twice.
     totp_last_step: number | null;
+    // Null until the user follows the link in the verification email.
+    email_verified_at: number | null;
+    // Milliseconds since the epoch.
+    created_at: number;
 };
 
 export type RefreshToken = {
@@ -22,7 +26,7 @@ export type RefreshToken = {
 };
 
 const USER_COLUMNS =
-    "id, email, password_hash, totp_secret, totp_enabled_at, totp_last_step";
+    "id, email, password_hash, totp_secret, totp_enabled_at, totp_last_step, email_verified_at, created_at";
 
 export function openDb(path: string) {
     const db = new Database(path, { create: true, strict: true });
@@ -40,15 +44,17 @@ export function openDb(path: string) {
                 id: crypto.randomUUID(),
                 email,
                 password_hash: passwordHash,
+                created_at: Date.now(),
             };
             db.query(
-                "INSERT INTO users (id, email, password_hash, created_at) VALUES ($id, $email, $password_hash, $now)",
-            ).run({ ...user, now: Date.now() });
+                "INSERT INTO users (id, email, password_hash, created_at) VALUES ($id, $email, $password_hash, $created_at)",
+            ).run(user);
             return {
                 ...user,
                 totp_secret: null,
                 totp_enabled_at: null,
                 totp_last_step: null,
+                email_verified_at: null,
             };
         },
 
@@ -172,6 +178,67 @@ export function openDb(path: string) {
                 .run(Date.now(), userId, codeHash);
             return changes === 1;
         },
+
+        // Deletes the account for `email` if it was never confirmed and was
+        // created before `createdBefore`. True if one was deleted.
+        deleteUnverifiedUser(email: string, createdBefore: number): boolean {
+            const { changes } = db
+                .query(
+                    "DELETE FROM users WHERE email = ? AND email_verified_at IS NULL AND created_at <= ?",
+                )
+                .run(email, createdBefore);
+            return changes === 1;
+        },
+
+        // Stores a new pending link for the user, replacing any earlier one,
+        // so only the latest email works.
+        setEmailVerification(
+            userId: string,
+            tokenHash: string,
+            expiresAt: number,
+        ) {
+            db.query(
+                `INSERT INTO email_verifications (user_id, token_hash, expires_at, created_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (user_id) DO UPDATE SET
+                    token_hash = excluded.token_hash,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at,
+                    sends = sends + 1`,
+            ).run(userId, tokenHash, expiresAt, Date.now());
+        },
+
+        // When the user's pending link was sent and how many emails this
+        // sign-up has had, or null if none.
+        emailVerificationSent(
+            userId: string,
+        ): { sentAt: number; sends: number } | null {
+            return (
+                db
+                    .query<{ sentAt: number; sends: number }, [string]>(
+                        "SELECT created_at AS sentAt, sends FROM email_verifications WHERE user_id = ?",
+                    )
+                    .get(userId) ?? null
+            );
+        },
+
+        // Marks the email verified and uses the link up. The user's id, or
+        // null when the token is unknown, already used or expired.
+        verifyEmail: db.transaction((tokenHash: string): string | null => {
+            const row = db
+                .query<{ user_id: string }, [string, number]>(
+                    "SELECT user_id FROM email_verifications WHERE token_hash = ? AND expires_at > ?",
+                )
+                .get(tokenHash, Date.now());
+            if (!row) return null;
+            db.query(
+                "UPDATE users SET email_verified_at = ? WHERE id = ? AND email_verified_at IS NULL",
+            ).run(Date.now(), row.user_id);
+            db.query("DELETE FROM email_verifications WHERE user_id = ?").run(
+                row.user_id,
+            );
+            return row.user_id;
+        }),
 
         // refresh_tokens and recovery_codes rows go with it (ON DELETE CASCADE).
         deleteUser(id: string) {

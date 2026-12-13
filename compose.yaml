@@ -26,6 +26,10 @@ services:
       DB_PATH: /data/auth.sqlite
       # Deleting an account first erases the user's files in Blob_storage.
       ERASE_URLS: http://blob:3000/files
+      # Verification links are written to the log, not emailed (README
+      # "Email verification"). Use ses with MAIL_FROM in production.
+      MAIL_TRANSPORT: log
+      APP_URL: http://localhost:5173
       LOG_LEVEL: info
     # JSON lines on stdout; rotate so they don't fill the disk.
     logging:

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,10 +19,32 @@ afterEach(() => {
 
 type LogLine = Record<string, unknown>;
 
-async function setup(options: Parameters<typeof startServer>[0] = {}) {
+// Most tests are about what happens after sign-up, so `post("/register")`
+// confirms the email straight away unless `verifyEmails: false`. The
+// confirmation goes to the database directly, so it uses none of the rate
+// limit budget and writes no request log line.
+async function setup(
+    options: Parameters<typeof startServer>[0] & {
+        verifyEmails?: boolean;
+    } = {},
+) {
+    const { verifyEmails = true, ...serverOptions } = options;
     const lines: LogLine[] = [];
     const raw: string[] = [];
+    const sent: { to: string; link: string }[] = [];
+    const db = serverOptions.db ?? openDb(serverOptions.dbPath ?? ":memory:");
     const server = await startServer({
+        db,
+        emailVerification: {
+            mailer: {
+                async sendVerification(to, link) {
+                    sent.push({ to, link });
+                },
+            },
+            appUrl: "http://app.test",
+            ttlSeconds: 60 * 60,
+            resendCooldownSeconds: 60,
+        },
         logger: createLogger({
             service: "auth",
             level: "debug",
@@ -40,13 +62,20 @@ async function setup(options: Parameters<typeof startServer>[0] = {}) {
         corsOrigin: "http://app.test",
         cookieSecure: false,
         eraseUrls: [],
-        ...options,
+        ...serverOptions,
     });
     servers.push(server);
     const base = `http://127.0.0.1:${server.port}`;
 
-    const post = (path: string, body?: unknown, cookie?: string) =>
-        fetch(base + path, {
+    // The token in the latest verification email to that address.
+    const tokenFor = (email: string) =>
+        new URL(
+            sent.findLast((mail) => mail.to === email.toLowerCase())?.link ??
+                "http://none/",
+        ).hash.replace("#token=", "");
+
+    const post = async (path: string, body?: unknown, cookie?: string) => {
+        const response = await fetch(base + path, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -54,12 +83,21 @@ async function setup(options: Parameters<typeof startServer>[0] = {}) {
             },
             body: body === undefined ? undefined : JSON.stringify(body),
         });
+        if (verifyEmails && path === "/register" && response.status === 201) {
+            const { email } = await response.clone().json();
+            db.verifyEmail(sha256(tokenFor(email)));
+        }
+        return response;
+    };
 
     const find = (message: string) =>
         lines.filter((line) => line.message === message);
 
-    return { base, post, lines, raw, find };
+    return { base, post, lines, raw, find, sent, tokenFor, db };
 }
+
+const sha256 = (value: string) =>
+    new Bun.CryptoHasher("sha256").update(value).digest("hex");
 
 // "refresh_token=abc; Path=/; HttpOnly" -> "refresh_token=abc"
 const cookieFrom = (response: Response) =>
@@ -995,7 +1033,7 @@ test("opening an older database adds the MFA columns", () => {
 test("logs the schema migration at startup, once", async () => {
     const dbPath = join(mkdtempSync(join(tmpdir(), "auth-")), "auth.sqlite");
     const first = await setup({ dbPath });
-    expect(first.find("database migrated")).toMatchObject([{ from: 0, to: 2 }]);
+    expect(first.find("database migrated")).toMatchObject([{ from: 0, to: 3 }]);
 
     const again = await setup({ dbPath });
     expect(again.find("database migrated")).toEqual([]);
@@ -1043,5 +1081,251 @@ test("errors carry a stable code next to the English text", async () => {
         error: "Your sign-in expired. Sign in again.",
         code: "mfa_token_expired",
         restart: true,
+    });
+});
+
+describe("email verification", () => {
+    test("an unconfirmed account can't sign in until the link is used, once", async () => {
+        const { post, sent, tokenFor, raw } = await setup({
+            verifyEmails: false,
+        });
+
+        const registered = await post("/register", credentials);
+        expect(registered.status).toBe(201);
+        expect(await registered.json()).toMatchObject({
+            email: "user@example.com",
+            verificationRequired: true,
+            emailSent: true,
+        });
+        expect(sent).toHaveLength(1);
+        expect(sent[0]?.to).toBe("user@example.com");
+        expect(sent[0]?.link).toStartWith(
+            "http://app.test/verify-email#token=",
+        );
+
+        // A wrong password still says only that, so this reveals nothing.
+        expect(
+            await (
+                await post("/login", { ...credentials, password: "wrong pass" })
+            ).json(),
+        ).toMatchObject({ code: "invalid_credentials" });
+        const refused = await post("/login", credentials);
+        expect(refused.status).toBe(403);
+        expect(await refused.json()).toMatchObject({
+            code: "email_not_verified",
+        });
+        expect(refused.headers.get("set-cookie")).toBeNull();
+
+        const token = tokenFor(credentials.email);
+        const verified = await post("/verify-email", { token });
+        expect(verified.status).toBe(200);
+        expect(await verified.json()).toEqual({ verified: true });
+        expect((await post("/login", credentials)).status).toBe(200);
+
+        // Used up.
+        const again = await post("/verify-email", { token });
+        expect(again.status).toBe(400);
+        expect(await again.json()).toMatchObject({
+            code: "invalid_verification_link",
+        });
+        expect((await post("/verify-email", {})).status).toBe(400);
+        // The link is a credential: it never reaches the log.
+        expect(raw.join("\n")).not.toContain(token);
+    });
+
+    test("only plain addresses are accepted, so a link can't go to another mailbox", async () => {
+        const { post, sent } = await setup({ verifyEmails: false });
+        for (const email of [
+            "x<me@example.com>",
+            "<me@example.com>",
+            '"me"@example.com',
+            "a@example.com,b@example.com",
+            "me@example.com;x",
+            "me@-example.com",
+        ]) {
+            const response = await post("/register", {
+                email,
+                password: "correct horse",
+            });
+            expect(response.status).toBe(400);
+        }
+        expect(sent).toHaveLength(0);
+        expect(
+            (
+                await post("/register", {
+                    email: "first.last+tag@sub.example.co",
+                    password: "correct horse",
+                })
+            ).status,
+        ).toBe(201);
+    });
+
+    test("an unconfirmed account frees its address once its link has expired", async () => {
+        startClock();
+        const { post, tokenFor } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        // Still within the link's lifetime: the address is taken.
+        expect((await post("/register", credentials)).status).toBe(409);
+
+        advance(60 * 60 + 1);
+        const owner = { ...credentials, password: "the real owner" };
+        const stale = tokenFor(credentials.email);
+        expect((await post("/register", owner)).status).toBe(201);
+        // The stale account's link went with it.
+        expect((await post("/verify-email", { token: stale })).status).toBe(
+            400,
+        );
+        await post("/verify-email", { token: tokenFor(credentials.email) });
+        expect((await post("/login", credentials)).status).toBe(401);
+        expect((await post("/login", owner)).status).toBe(200);
+    });
+
+    test("resending can't keep an address past the first link's lifetime", async () => {
+        startClock();
+        const { post, sent, tokenFor } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        advance(60 * 60 - 60);
+        await post("/verify-email/resend", { email: credentials.email });
+        await Bun.sleep(10);
+        expect(sent).toHaveLength(2);
+        const resent = tokenFor(credentials.email);
+
+        advance(61);
+        // The resent link ended with the first one; no more resends.
+        expect((await post("/verify-email", { token: resent })).status).toBe(
+            400,
+        );
+        await post("/verify-email/resend", { email: credentials.email });
+        await Bun.sleep(10);
+        expect(sent).toHaveLength(2);
+        // So the address is free again.
+        expect((await post("/register", credentials)).status).toBe(201);
+    });
+
+    test("a resent link works until the first link's lifetime ends", async () => {
+        startClock();
+        const { post, tokenFor } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        advance(61);
+        await post("/verify-email/resend", { email: credentials.email });
+        await Bun.sleep(10);
+        expect((await post("/register", credentials)).status).toBe(409);
+        expect(
+            (
+                await post("/verify-email", {
+                    token: tokenFor(credentials.email),
+                })
+            ).status,
+        ).toBe(200);
+    });
+
+    test("an unconfirmed account with MFA is refused before any code step", async () => {
+        const { post, db } = await setup({ verifyEmails: false });
+        const { id } = await (await post("/register", credentials)).json();
+        db.setTotpSecret(id, "x");
+        db.enableTotp(id, 1);
+        const response = await post("/login", credentials);
+        expect(response.status).toBe(403);
+        expect((await response.json()).mfaToken).toBeUndefined();
+    });
+
+    test("links expire", async () => {
+        startClock();
+        const { post, tokenFor } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        advance(60 * 60 + 1);
+        expect(
+            (
+                await post("/verify-email", {
+                    token: tokenFor(credentials.email),
+                })
+            ).status,
+        ).toBe(400);
+        const login = await post("/login", credentials);
+        expect(login.status).toBe(403);
+        expect((await login.json()).code).toBe("verification_expired");
+    });
+
+    test("resend replaces the link, waits a minute between emails and never reveals accounts", async () => {
+        startClock();
+        const { post, sent, tokenFor } = await setup({ verifyEmails: false });
+        const resend = async (email: string) => {
+            const response = await post("/verify-email/resend", { email });
+            expect(response.status).toBe(202);
+            expect(await response.json()).toEqual({ accepted: true });
+            // The email goes out after the answer.
+            await Bun.sleep(10);
+        };
+
+        await resend("nobody@example.com");
+        expect(sent).toHaveLength(0);
+
+        await post("/register", credentials);
+        const first = tokenFor(credentials.email);
+        // Too soon after the sign-up email.
+        await resend(credentials.email);
+        expect(sent).toHaveLength(1);
+
+        advance(61);
+        await resend(" USER@example.com ");
+        expect(sent).toHaveLength(2);
+        const second = tokenFor(credentials.email);
+        expect(second).not.toBe(first);
+
+        // Only the latest link works.
+        expect((await post("/verify-email", { token: first })).status).toBe(
+            400,
+        );
+        expect((await post("/verify-email", { token: second })).status).toBe(
+            200,
+        );
+
+        advance(61);
+        await resend(credentials.email);
+        expect(sent).toHaveLength(2);
+    });
+
+    test("a sign-up gets at most 5 verification emails", async () => {
+        startClock();
+        const { post, sent } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        for (let i = 0; i < 6; i++) {
+            advance(61);
+            await post("/verify-email/resend", { email: credentials.email });
+            await Bun.sleep(10);
+        }
+        expect(sent).toHaveLength(5);
+    });
+
+    test("a failed send still creates the account, and resend can retry", async () => {
+        startClock();
+        let fail = true;
+        const links: string[] = [];
+        const { post, find } = await setup({
+            verifyEmails: false,
+            emailVerification: {
+                mailer: {
+                    async sendVerification(_to, link) {
+                        if (fail) throw new Error("SES is down");
+                        links.push(link);
+                    },
+                },
+                appUrl: "http://app.test///",
+                ttlSeconds: 600,
+                resendCooldownSeconds: 60,
+            },
+        });
+
+        const registered = await post("/register", credentials);
+        expect(registered.status).toBe(201);
+        expect((await registered.json()).emailSent).toBe(false);
+        expect(find("verification email failed")).toHaveLength(1);
+
+        fail = false;
+        advance(61);
+        await post("/verify-email/resend", { email: credentials.email });
+        await Bun.sleep(10);
+        // A trailing slash on APP_URL doesn't double up.
+        expect(links[0]).toStartWith("http://app.test/verify-email#token=");
     });
 });
