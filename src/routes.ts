@@ -648,15 +648,47 @@ export function createRoutes(config: AuthConfig) {
                     ctx.log.warn("verify email rate limited", { clientIp: ip });
                     return fail("rate_limited", 429);
                 }
-                const token = field(await readBody(request), "token");
+                const body = await readBody(request);
+                const token = field(body, "token");
+                const password = field(body, "password");
                 // Real tokens are 43 characters.
-                const userId =
-                    token && token.length <= 64
-                        ? db.verifyEmail(sha256(token))
-                        : null;
+                const tokenHash =
+                    token && token.length <= 64 ? sha256(token) : null;
+                const pending = tokenHash
+                    ? db.pendingEmailVerification(tokenHash)
+                    : null;
+                if (!tokenHash || !pending) {
+                    ctx.log.info("email verification failed", {
+                        clientIp: ip,
+                        reason: "invalid_link",
+                    });
+                    return fail("invalid_verification_link", 400);
+                }
+                // The link alone isn't enough: someone could sign up with
+                // another person's address, and if that person opened the
+                // email, the account (with the other's password) would be
+                // confirmed for good. Only whoever chose the password can
+                // confirm, and a wrong one leaves the link usable.
+                const valid =
+                    password.length > 0 &&
+                    password.length <= 256 &&
+                    (await Bun.password.verify(password, pending.passwordHash));
+                if (!valid) {
+                    ctx.log.warn("email verification failed", {
+                        userId: pending.userId,
+                        clientIp: ip,
+                        reason: "wrong_password",
+                    });
+                    return fail("wrong_password", 401);
+                }
+                ctx.userId = pending.userId;
+                // Checked again inside the transaction: the link may have
+                // been used or replaced while the password was hashed.
+                const userId = db.verifyEmail(tokenHash);
                 if (!userId) {
                     ctx.log.info("email verification failed", {
                         clientIp: ip,
+                        reason: "invalid_link",
                     });
                     return fail("invalid_verification_link", 400);
                 }

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { openDb } from "./db";
 import { loadSigningKey } from "./keys";
 import { createLogger } from "./log";
-import { mailerFromEnv } from "./mail";
+import { appUrlFromEnv, mailerFromEnv } from "./mail";
 import { createSecretBox } from "./mfa";
 import { type AuthConfig, createRoutes, errorBody, instrument } from "./routes";
 import { parseTrustProxy } from "./trustedProxy";
@@ -62,7 +62,7 @@ export async function startServer(options: ServerOptions = {}) {
         logger,
         emailVerification: options.emailVerification ?? {
             mailer: mailerFromEnv(env, logger),
-            appUrl: env.APP_URL || "http://localhost:5173",
+            appUrl: appUrlFromEnv(env),
             ttlSeconds: 24 * 60 * 60,
             resendCooldownSeconds: 60,
         },

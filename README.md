@@ -55,7 +55,7 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 | Method & path | Body | Response |
 | --- | --- | --- |
 | `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email, verificationRequired: true, emailSent }` and emails a confirmation link, `409` if the email exists |
-| `POST /verify-email` | `{ token }` (from the link) | `200 { verified: true }`; `400` for an unknown, used, replaced or expired link |
+| `POST /verify-email` | `{ token, password }` (token from the link, the sign-up password) | `200 { verified: true }`; `400` for an unknown, used, replaced or expired link; `401 wrong_password`, and the link still works |
 | `POST /verify-email/resend` | `{ email }` | Always `202 { accepted: true }`; sends a new link only to an unconfirmed account within 24 hours of sign-up, at most once a minute and 5 emails per sign-up |
 | `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials, `403 email_not_verified` when the password is right but the email isn't confirmed yet, `403 verification_expired` when the 24 hours to confirm it have passed (sign up again). With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
 | `POST /login/mfa` | `{ mfaToken, code }` | `200 { accessToken }` and sets the refresh cookie; `401 { error, code }` for a wrong code (try again) or `401 { error, code, restart: true }` to start over |
@@ -72,14 +72,14 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 
 **Deleting an account (GDPR right to erasure).** `DELETE /me` first calls every URL in `ERASE_URLS` (comma-separated, default `http://localhost:3000/files`, compose uses `http://blob:3000/files`) with `DELETE` and the user's own access token, so each service erases that user's data. Only when all of them return 2xx are the user and their sessions deleted. Add todos_service's erase endpoint to the list once it exists.
 
-**Email verification.** A new account can't sign in until its address is confirmed, so the storage quota can't be multiplied with made-up addresses. `POST /register` emails a link to `<APP_URL>/verify-email#token=…` (the token is in the fragment, so it never reaches a server log or a `Referer` header). The frontend posts the token to `POST /verify-email`. A link works once and a resend replaces it. Every link, resent ones too, expires 24 hours after sign-up; after that, signing up again with the same address starts over, so nobody can hold someone else's address by resending. Only its SHA-256 is stored. `POST /login` answers `403 email_not_verified` only after the password check, so it reveals no more than before. Accounts that existed before this feature count as confirmed.
+**Email verification.** A new account can't sign in until its address is confirmed, so the storage quota can't be multiplied with made-up addresses. `POST /register` emails a link to `<APP_URL>/verify-email#token=…` (the token is in the fragment, so it never reaches a server log or a `Referer` header). The frontend asks for the password and posts it with the token to `POST /verify-email`: the link alone isn't enough, so the owner of an address can't be tricked into confirming a sign-up someone else made with it (and that person's password). A link works once and a resend replaces it. Every link, resent ones too, expires 24 hours after sign-up; after that, signing up again with the same address starts over, so nobody can hold someone else's address by resending. Only its SHA-256 is stored. `POST /login` answers `403 email_not_verified` only after the password check, so it reveals no more than before. Accounts that existed before this feature count as confirmed.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `MAIL_TRANSPORT` | `log` | `ses` sends with Amazon SES (API v2). `log` writes the email, link included, to the log instead: local development and the e2e suite only. With `NODE_ENV=production` (set in the Docker image) it must be set explicitly, or the service won't start. |
 | `MAIL_FROM` | – | Sender, e.g. `Blob storage <no-reply@example.com>`. Required with `ses`; the address or its domain must be a verified SES identity. |
 | `SES_REGION` | `AWS_REGION` | Region of the SES identity; with `ses`, one of the two is required. Credentials come from the usual AWS sources (environment, profile, task role) and need `ses:SendEmail` on that identity. |
-| `APP_URL` | `http://localhost:5173` | The frontend's address, used in links. |
+| `APP_URL` | `http://localhost:5173` | The frontend's address, used in links. Required with `NODE_ENV=production` (set in the Docker image), so a deploy can't send links to localhost; must be an `http(s)` URL. |
 
 New SES accounts are in the sandbox and can only send to verified addresses: request production access before real sign-ups.
 
@@ -99,7 +99,7 @@ curl -X POST localhost:4000/register -H 'content-type: application/json' \
   -d '{"email":"me@example.com","password":"password123"}'
 # With MAIL_TRANSPORT=log the link is in the log ("email not sent"); post its token:
 curl -X POST localhost:4000/verify-email -H 'content-type: application/json' \
-  -d '{"token":"<token from the link>"}'
+  -d '{"token":"<token from the link>","password":"password123"}'
 curl -i -X POST localhost:4000/login -H 'content-type: application/json' \
   -d '{"email":"me@example.com","password":"password123"}'
 ```
