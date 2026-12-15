@@ -30,6 +30,13 @@ const routes = createRoutes({
         resendCooldownSeconds: 60,
     },
     logger: createLogger({ service: "auth", write: () => {} }),
+    loginBackoff: {
+        threshold: 5,
+        baseSeconds: 30,
+        maxSeconds: 900,
+        resetSeconds: 3600,
+    },
+    passwordCheck: null,
     mfa: {
         box: await createSecretBox(generateMfaKey()),
         issuer: "test",

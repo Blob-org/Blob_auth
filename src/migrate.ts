@@ -4,6 +4,9 @@ import mfa from "./migrations/002_mfa.sql" with { type: "text" };
 import emailVerification from "./migrations/003_email_verification.sql" with {
     type: "text",
 };
+import loginBackoff from "./migrations/004_login_backoff.sql" with {
+    type: "text",
+};
 
 // Schema changes, applied in order. To change the schema, add the next
 // numbered file in src/migrations/ and list it here. Never edit one that has
@@ -14,6 +17,7 @@ export const MIGRATIONS: Migration[] = [
     { version: 1, name: "init", sql: init },
     { version: 2, name: "mfa", sql: mfa },
     { version: 3, name: "email_verification", sql: emailVerification },
+    { version: 4, name: "login_backoff", sql: loginBackoff },
 ];
 
 const hasTable = (db: Database, table: string) =>

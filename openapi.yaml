@@ -42,7 +42,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Registered"
         "400":
-          description: The email is invalid, or the password isn't 8–256 characters.
+          description: |
+            The email is invalid, the password isn't 8–256 characters, or the
+            password appears in a known data breach (Have I Been Pwned).
           content:
             application/json:
               schema:
@@ -56,6 +58,10 @@ paths:
                   value:
                     error: Password must be 8-256 characters
                     code: invalid_password_length
+                breached:
+                  value:
+                    error: This password has appeared in a data breach. Choose another one
+                    code: password_breached
         "409":
           description: The email is already registered.
           content:
@@ -120,7 +126,38 @@ paths:
                 error: Confirm your email address first
                 code: email_not_verified
         "429":
-          $ref: "#/components/responses/TooManyRequests"
+          description: |
+            Too many requests from this IP (`rate_limited`), or too many wrong
+            passwords in a row for this email address (`login_backoff`). After
+            5 wrong passwords, sign-in for the address is locked for 30
+            seconds, doubling with each further wrong password up to 15
+            minutes; the right password clears it. Unknown addresses are
+            counted the same way. `Retry-After` and `retryAfterSeconds` say
+            how long to wait.
+          headers:
+            Retry-After:
+              description: Seconds until sign-in is allowed again (login_backoff only).
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - type: object
+                    properties:
+                      retryAfterSeconds:
+                        type: integer
+              examples:
+                ip:
+                  value:
+                    error: Too many requests
+                    code: rate_limited
+                account:
+                  value:
+                    error: Too many wrong passwords for this account. Try again later
+                    code: login_backoff
+                    retryAfterSeconds: 30
 
   /verify-email:
     post:
@@ -659,8 +696,10 @@ components:
           description: Stable identifier for the error. Clients key on this (e.g. to translate it); `error` is English text and may be reworded.
           enum:
             - rate_limited
+            - login_backoff
             - invalid_email
             - invalid_password_length
+            - password_breached
             - email_taken
             - invalid_credentials
             - mfa_token_expired
@@ -704,8 +743,10 @@ components:
           description: Stable identifier for the error. Clients key on this (e.g. to translate it); `error` is English text and may be reworded.
           enum:
             - rate_limited
+            - login_backoff
             - invalid_email
             - invalid_password_length
+            - password_breached
             - email_taken
             - invalid_credentials
             - mfa_token_expired
