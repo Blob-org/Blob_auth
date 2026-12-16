@@ -24,11 +24,15 @@ const routes = createRoutes({
     trustProxy: false,
     eraseUrls: [],
     emailVerification: {
-        mailer: { sendVerification: async () => {} },
+        mailer: {
+            sendVerification: async () => {},
+            sendPasswordReset: async () => {},
+        },
         appUrl: "http://app.test",
         ttlSeconds: 60,
         resendCooldownSeconds: 60,
     },
+    passwordReset: { ttlSeconds: 3600, cooldownSeconds: 60, maxPerDay: 5 },
     logger: createLogger({ service: "auth", write: () => {} }),
     loginBackoff: {
         threshold: 5,

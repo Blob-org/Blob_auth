@@ -35,6 +35,32 @@ test("the SES mailer sends a text and HTML email with the link", async () => {
     );
 });
 
+test("the SES mailer sends the password reset email with its link", async () => {
+    const commands: SendEmailCommand[] = [];
+    const mailer = createSesMailer({
+        from: "no-reply@example.com",
+        client: {
+            send: (async (command: SendEmailCommand) => {
+                commands.push(command);
+                return {};
+            }) as never,
+        },
+    });
+    await mailer.sendPasswordReset(
+        "user@example.com",
+        "https://app.example.com/reset-password#token=abc",
+    );
+    const input = commands[0]?.input;
+    expect(input?.Destination?.ToAddresses).toEqual(["user@example.com"]);
+    expect(input?.Content?.Simple?.Subject?.Data).toBe("Reset your password");
+    expect(input?.Content?.Simple?.Body?.Text?.Data).toContain(
+        "https://app.example.com/reset-password#token=abc",
+    );
+    expect(input?.Content?.Simple?.Body?.Html?.Data).toContain(
+        'href="https://app.example.com/reset-password#token=abc"',
+    );
+});
+
 test("the log mailer writes the link to the log instead", async () => {
     const lines: string[] = [];
     const mailer = createLogMailer(
@@ -45,6 +71,11 @@ test("the log mailer writes the link to the log instead", async () => {
         level: "warn",
         to: "user@example.com",
         link: "http://x/#token=t",
+    });
+    await mailer.sendPasswordReset("user@example.com", "http://x/#token=r");
+    expect(JSON.parse(lines[1] ?? "{}")).toMatchObject({
+        kind: "password_reset",
+        link: "http://x/#token=r",
     });
 });
 

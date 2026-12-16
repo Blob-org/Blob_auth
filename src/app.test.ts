@@ -32,6 +32,7 @@ async function setup(
     const lines: LogLine[] = [];
     const raw: string[] = [];
     const sent: { to: string; link: string }[] = [];
+    const resets: { to: string; link: string }[] = [];
     const db = serverOptions.db ?? openDb(serverOptions.dbPath ?? ":memory:");
     const server = await startServer({
         db,
@@ -41,6 +42,9 @@ async function setup(
             mailer: {
                 async sendVerification(to, link) {
                     sent.push({ to, link });
+                },
+                async sendPasswordReset(to, link) {
+                    resets.push({ to, link });
                 },
             },
             appUrl: "http://app.test",
@@ -76,6 +80,13 @@ async function setup(
                 "http://none/",
         ).hash.replace("#token=", "");
 
+    // The token in the latest password reset email to that address.
+    const resetTokenFor = (email: string) =>
+        new URL(
+            resets.findLast((mail) => mail.to === email.toLowerCase())?.link ??
+                "http://none/",
+        ).hash.replace("#token=", "");
+
     const post = async (path: string, body?: unknown, cookie?: string) => {
         const response = await fetch(base + path, {
             method: "POST",
@@ -95,7 +106,18 @@ async function setup(
     const find = (message: string) =>
         lines.filter((line) => line.message === message);
 
-    return { base, post, lines, raw, find, sent, tokenFor, db };
+    return {
+        base,
+        post,
+        lines,
+        raw,
+        find,
+        sent,
+        tokenFor,
+        resets,
+        resetTokenFor,
+        db,
+    };
 }
 
 const sha256 = (value: string) =>
@@ -1035,7 +1057,7 @@ test("opening an older database adds the MFA columns", () => {
 test("logs the schema migration at startup, once", async () => {
     const dbPath = join(mkdtempSync(join(tmpdir(), "auth-")), "auth.sqlite");
     const first = await setup({ dbPath });
-    expect(first.find("database migrated")).toMatchObject([{ from: 0, to: 4 }]);
+    expect(first.find("database migrated")).toMatchObject([{ from: 0, to: 5 }]);
 
     const again = await setup({ dbPath });
     expect(again.find("database migrated")).toEqual([]);
@@ -1311,6 +1333,7 @@ describe("email verification", () => {
                         if (fail) throw new Error("SES is down");
                         links.push(link);
                     },
+                    async sendPasswordReset() {},
                 },
                 appUrl: "http://app.test///",
                 ttlSeconds: 600,
@@ -1489,5 +1512,387 @@ describe("breached passwords", () => {
     test("sign-up goes ahead when the check can't tell", async () => {
         const { post } = await setup({ passwordCheck: async () => null });
         expect((await post("/register", credentials)).status).toBe(201);
+    });
+});
+
+describe("forgot password", () => {
+    const newPassword = "a brand new passphrase";
+    // The mailer isn't awaited by /password/forgot.
+    const forgot = async (
+        post: (path: string, body?: unknown) => Promise<Response>,
+        email = credentials.email,
+    ) => {
+        const response = await post("/password/forgot", { email });
+        await Bun.sleep(10);
+        return response;
+    };
+
+    test("emails a one-hour, single-use link that sets a new password", async () => {
+        startClock();
+        const { post, resets, resetTokenFor, find } = await setup();
+        await post("/register", credentials);
+
+        const response = await forgot(post);
+        expect(response.status).toBe(202);
+        expect(await response.json()).toEqual({ accepted: true });
+        expect(resets).toHaveLength(1);
+        expect(resets[0]?.to).toBe("user@example.com");
+        expect(resets[0]?.link).toStartWith(
+            "http://app.test/reset-password#token=",
+        );
+        const token = resetTokenFor(credentials.email);
+        expect(token).toHaveLength(43);
+
+        const reset = await post("/password/reset", {
+            token,
+            password: newPassword,
+        });
+        expect(reset.status).toBe(200);
+        expect(await reset.json()).toEqual({ reset: true });
+        expect(find("password reset")).toHaveLength(1);
+
+        expect((await post("/login", credentials)).status).toBe(401);
+        const login = await post("/login", {
+            email: credentials.email,
+            password: newPassword,
+        });
+        expect(login.status).toBe(200);
+
+        // Used up.
+        const again = await post("/password/reset", {
+            token,
+            password: "yet another passphrase",
+        });
+        expect(again.status).toBe(400);
+        expect((await again.json()).code).toBe("invalid_reset_link");
+    });
+
+    test("answers the same for unknown addresses and sends nothing", async () => {
+        const { post, resets, find } = await setup();
+        await post("/register", credentials);
+        for (const email of ["nobody@example.com", "not an email", ""]) {
+            const response = await forgot(post, email);
+            expect(response.status).toBe(202);
+            expect(await response.json()).toEqual({ accepted: true });
+        }
+        expect(resets).toHaveLength(0);
+        expect(find("password reset skipped")).toHaveLength(3);
+        const known = await forgot(post);
+        expect(known.status).toBe(202);
+        expect(resets).toHaveLength(1);
+    });
+
+    test("links expire after an hour", async () => {
+        startClock();
+        const { post, resetTokenFor } = await setup();
+        await post("/register", credentials);
+        await forgot(post);
+        advance(60 * 60);
+        const reset = await post("/password/reset", {
+            token: resetTokenFor(credentials.email),
+            password: newPassword,
+        });
+        expect(reset.status).toBe(400);
+        expect((await reset.json()).code).toBe("invalid_reset_link");
+        expect((await post("/login", credentials)).status).toBe(200);
+    });
+
+    test("a new request replaces the link, at most once a minute", async () => {
+        startClock();
+        const { post, resets, resetTokenFor, find } = await setup();
+        await post("/register", credentials);
+        await forgot(post);
+        const first = resetTokenFor(credentials.email);
+        await forgot(post);
+        expect(resets).toHaveLength(1);
+        expect(find("password reset skipped")).toEqual([
+            expect.objectContaining({ reason: "cooldown" }),
+        ]);
+
+        advance(61);
+        await forgot(post);
+        expect(resets).toHaveLength(2);
+        const second = resetTokenFor(credentials.email);
+        expect(second).not.toBe(first);
+        expect(
+            (
+                await post("/password/reset", {
+                    token: first,
+                    password: newPassword,
+                })
+            ).status,
+        ).toBe(400);
+        expect(
+            (
+                await post("/password/reset", {
+                    token: second,
+                    password: newPassword,
+                })
+            ).status,
+        ).toBe(200);
+    });
+
+    test("an account gets at most 5 reset emails a day", async () => {
+        startClock();
+        const { post, resets, resetTokenFor, find } = await setup();
+        await post("/register", credentials);
+        for (let i = 0; i < 6; i++) {
+            expect((await forgot(post)).status).toBe(202);
+            advance(61);
+        }
+        expect(resets).toHaveLength(5);
+        expect(find("password reset skipped")).toEqual([
+            expect.objectContaining({ reason: "limit" }),
+        ]);
+        // Using a link doesn't reset the count.
+        await post("/password/reset", {
+            token: resetTokenFor(credentials.email),
+            password: newPassword,
+        });
+        await forgot(post);
+        expect(resets).toHaveLength(5);
+
+        advance(24 * 60 * 60);
+        await forgot(post);
+        expect(resets).toHaveLength(6);
+    });
+
+    test("a failed send still answers 202 and is logged", async () => {
+        const { post, find } = await setup({
+            emailVerification: {
+                mailer: {
+                    async sendVerification() {},
+                    async sendPasswordReset() {
+                        throw new Error("SES is down");
+                    },
+                },
+                appUrl: "http://app.test",
+                ttlSeconds: 600,
+                resendCooldownSeconds: 60,
+            },
+        });
+        await post("/register", credentials);
+        expect((await forgot(post)).status).toBe(202);
+        expect(find("password reset email failed")).toEqual([
+            expect.objectContaining({ error: "Error: SES is down" }),
+        ]);
+    });
+
+    test("signs the account out everywhere", async () => {
+        const { post, resetTokenFor } = await setup();
+        await post("/register", credentials);
+        const sessions = [
+            await post("/login", credentials),
+            await post("/login", credentials),
+        ].map(cookieFrom);
+        await forgot(post);
+        await post("/password/reset", {
+            token: resetTokenFor(credentials.email),
+            password: newPassword,
+        });
+        for (const cookie of sessions) {
+            expect((await post("/refresh", undefined, cookie)).status).toBe(
+                401,
+            );
+        }
+    });
+
+    test("applies the sign-up password rules and keeps the link on a refused password", async () => {
+        const { post, resetTokenFor, find } = await setup({
+            passwordCheck: async (password) => password === "password123",
+        });
+        await post("/register", credentials);
+        await forgot(post);
+        const token = resetTokenFor(credentials.email);
+
+        const short = await post("/password/reset", {
+            token,
+            password: "short",
+        });
+        expect(short.status).toBe(400);
+        expect((await short.json()).code).toBe("invalid_password_length");
+        const long = await post("/password/reset", {
+            token,
+            password: "x".repeat(257),
+        });
+        expect((await long.json()).code).toBe("invalid_password_length");
+        const breached = await post("/password/reset", {
+            token,
+            password: "password123",
+        });
+        expect(breached.status).toBe(400);
+        expect((await breached.json()).code).toBe("password_breached");
+        expect(
+            find("password reset rejected").map((line) => line.reason),
+        ).toEqual([
+            "invalid_password",
+            "invalid_password",
+            "password_breached",
+        ]);
+
+        expect(
+            (await post("/password/reset", { token, password: newPassword }))
+                .status,
+        ).toBe(200);
+    });
+
+    test("an invalid link is refused before the password is checked", async () => {
+        const checked: string[] = [];
+        const { post } = await setup({
+            passwordCheck: async (password) => {
+                checked.push(password);
+                return false;
+            },
+        });
+        for (const token of ["", "nope", "x".repeat(65)]) {
+            const response = await post("/password/reset", {
+                token,
+                password: newPassword,
+            });
+            expect(response.status).toBe(400);
+            expect((await response.json()).code).toBe("invalid_reset_link");
+        }
+        expect(checked).toEqual([]);
+    });
+
+    test("two requests racing with one link: only one wins", async () => {
+        const { post, resetTokenFor } = await setup();
+        await post("/register", credentials);
+        await forgot(post);
+        const token = resetTokenFor(credentials.email);
+        const statuses = await Promise.all(
+            ["first passphrase", "second passphrase"].map(
+                async (password) =>
+                    (await post("/password/reset", { token, password })).status,
+            ),
+        );
+        expect(statuses.sort()).toEqual([200, 400]);
+    });
+
+    test("clears the login backoff and confirms an unconfirmed address", async () => {
+        const { post, resetTokenFor, tokenFor, db } = await setup({
+            verifyEmails: false,
+        });
+        await post("/register", credentials);
+        // Someone else signed up with this address; its owner resets.
+        expect((await post("/login", credentials)).status).toBe(403);
+        for (let i = 0; i < 5; i++) {
+            await post("/login", { ...credentials, password: "wrong pass" });
+        }
+        expect((await post("/login", credentials)).status).toBe(429);
+
+        await forgot(post);
+        expect(
+            (
+                await post("/password/reset", {
+                    token: resetTokenFor(credentials.email),
+                    password: newPassword,
+                })
+            ).status,
+        ).toBe(200);
+        const user = db.findUserByEmail("user@example.com");
+        expect(user?.email_verified_at).not.toBeNull();
+        // The sign-up link no longer works.
+        expect(
+            (
+                await post("/verify-email", {
+                    token: tokenFor(credentials.email),
+                })
+            ).status,
+        ).toBe(400);
+        expect(
+            (
+                await post("/login", {
+                    email: credentials.email,
+                    password: newPassword,
+                })
+            ).status,
+        ).toBe(200);
+    });
+
+    test("confirms a sign-up even past its 24 hours to confirm", async () => {
+        startClock();
+        const { post, resetTokenFor } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        advance(2 * 60 * 60);
+        expect((await post("/login", credentials)).status).toBe(403);
+        await forgot(post);
+        await post("/password/reset", {
+            token: resetTokenFor(credentials.email),
+            password: newPassword,
+        });
+        expect(
+            (
+                await post("/login", {
+                    email: credentials.email,
+                    password: newPassword,
+                })
+            ).status,
+        ).toBe(200);
+    });
+
+    test("MFA stays on, and a code step started before the reset stops working", async () => {
+        const { post, passwordStep, codeStep, secret, resetTokenFor, find } =
+            await setupWithMfa();
+        const { mfaToken } = await passwordStep();
+
+        await forgot(post);
+        await post("/password/reset", {
+            token: resetTokenFor(credentials.email),
+            password: newPassword,
+        });
+
+        const stale = await codeStep(mfaToken, currentTotpCode(secret));
+        expect(stale.status).toBe(401);
+        expect(await stale.json()).toMatchObject({ restart: true });
+        expect(find("mfa failed").at(-1)).toMatchObject({
+            reason: "password_changed",
+        });
+
+        const login = await post("/login", {
+            email: credentials.email,
+            password: newPassword,
+        });
+        const fresh = await login.json();
+        expect(fresh).toMatchObject({ mfaRequired: true });
+        expect(
+            (await codeStep(fresh.mfaToken, currentTotpCode(secret))).status,
+        ).toBe(200);
+    });
+
+    test("both routes are rate limited per IP", async () => {
+        const { post, find } = await setup({
+            rateLimit: { limit: 2, windowMs: 60_000 },
+        });
+        expect((await forgot(post)).status).toBe(202);
+        expect(
+            (await post("/password/reset", { token: "x", password: "y" }))
+                .status,
+        ).toBe(400);
+        expect((await forgot(post)).status).toBe(429);
+        expect(
+            (await post("/password/reset", { token: "x", password: "y" }))
+                .status,
+        ).toBe(429);
+        expect(find("password reset rate limited")).toHaveLength(2);
+    });
+
+    test("logs no token, password or plain email", async () => {
+        const { post, raw, resetTokenFor } = await setup();
+        await post("/register", credentials);
+        await forgot(post);
+        const token = resetTokenFor(credentials.email);
+        await post("/password/reset", { token, password: "short" });
+        await post("/password/reset", { token, password: newPassword });
+        await forgot(post, "nobody@example.com");
+        const output = raw.join("\n").toLowerCase();
+        for (const secret of [
+            token,
+            newPassword,
+            credentials.email,
+            "nobody@example.com",
+        ]) {
+            expect(output).not.toContain(secret.toLowerCase());
+        }
     });
 });

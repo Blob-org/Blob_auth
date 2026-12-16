@@ -46,6 +46,16 @@ export type AuthConfig = {
         // Minimum time between two emails to the same user.
         resendCooldownSeconds: number;
     };
+    // Forgot-password links, sent with emailVerification's mailer to
+    // <appUrl>/reset-password.
+    passwordReset: {
+        // How long a link works.
+        ttlSeconds: number;
+        // Minimum time between two reset emails to the same user.
+        cooldownSeconds: number;
+        // At most this many reset emails per user per day.
+        maxPerDay: number;
+    };
     // Per-account slowdown after wrong passwords, on top of the per-IP
     // limit, so many IPs can't take turns guessing one account's password.
     loginBackoff: {
@@ -93,6 +103,7 @@ const MFA_AUDIENCE = "mfa";
 // Verification emails per sign-up, the first one included, so resend can't
 // be used to flood someone's inbox.
 const MAX_VERIFICATION_EMAILS = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
 // A plain address (RFC 5322 addr-spec, ASCII): no display names, angle
 // brackets, quotes or lists, which a mail provider could deliver to another
 // mailbox than the one stored.
@@ -106,6 +117,17 @@ const dummyHash = await Bun.password.hash("timing-equalizer");
 
 const sha256 = (value: string) =>
     new Bun.CryptoHasher("sha256").update(value).digest("hex");
+
+// 32 random bytes, base64url: refresh tokens and emailed links.
+const newToken = () =>
+    Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+        "base64url",
+    );
+
+// Changes whenever the password does (each hash has its own salt), so a
+// step-two token from before a password reset stops working.
+const passwordFingerprint = (passwordHash: string) =>
+    sha256(passwordHash).slice(0, 16);
 
 // "alice@example.com" -> "a***@example.com", so logs can be correlated without
 // holding the address.
@@ -139,6 +161,8 @@ const ERRORS = {
     verification_expired:
         "This sign-up wasn't confirmed in time. Sign up again with the same address",
     invalid_verification_link: "This link is invalid or has expired",
+    invalid_reset_link:
+        "This password reset link is invalid, used or expired. Ask for a new one",
     erase_failed: "Could not erase your data, try again",
     internal_error: "Internal server error",
     not_found: "Not found",
@@ -304,9 +328,7 @@ export function createRoutes(config: AuthConfig) {
         userId: string,
         mfa: boolean,
     ) {
-        const token = Buffer.from(
-            crypto.getRandomValues(new Uint8Array(32)),
-        ).toString("base64url");
+        const token = newToken();
         db.insertRefreshToken(
             userId,
             sha256(token),
@@ -326,10 +348,10 @@ export function createRoutes(config: AuthConfig) {
         request.cookies.delete({ name: REFRESH_COOKIE, path: "/" });
     }
 
-    function signMfaToken(userId: string) {
-        return new SignJWT({})
+    function signMfaToken(user: User) {
+        return new SignJWT({ pwd: passwordFingerprint(user.password_hash) })
             .setProtectedHeader({ alg: ALG, kid: key.kid })
-            .setSubject(userId)
+            .setSubject(user.id)
             .setIssuer(config.issuer)
             .setAudience(MFA_AUDIENCE)
             .setJti(crypto.randomUUID())
@@ -341,7 +363,7 @@ export function createRoutes(config: AuthConfig) {
     async function readMfaToken(
         token: string,
     ): Promise<
-        | { userId: string; jti: string; expiresAt: number }
+        | { userId: string; jti: string; expiresAt: number; pwd: unknown }
         | { error: "expired_token" | "invalid_token" }
     > {
         try {
@@ -356,6 +378,7 @@ export function createRoutes(config: AuthConfig) {
             return {
                 userId: payload.sub,
                 jti: payload.jti,
+                pwd: payload.pwd,
                 expiresAt: payload.exp * 1000,
             };
         } catch (error) {
@@ -427,9 +450,7 @@ export function createRoutes(config: AuthConfig) {
     // the user can ask for another email.
     async function sendVerification(user: User, log: Logger) {
         const { mailer, ttlSeconds } = config.emailVerification;
-        const token = Buffer.from(
-            crypto.getRandomValues(new Uint8Array(32)),
-        ).toString("base64url");
+        const token = newToken();
         // In the fragment, so the token never reaches a server log or a
         // Referer header.
         const link = `${appBase}/verify-email#token=${token}`;
@@ -452,6 +473,33 @@ export function createRoutes(config: AuthConfig) {
                 error: String(error),
             });
             return false;
+        }
+    }
+
+    // Like sendVerification: a new link replaces the old one, and a failed
+    // send is logged, not thrown (nobody awaits it).
+    async function sendPasswordReset(user: User, log: Logger) {
+        const token = newToken();
+        // In the fragment, so the token never reaches a server log or a
+        // Referer header.
+        const link = `${appBase}/reset-password#token=${token}`;
+        try {
+            db.setPasswordReset(
+                user.id,
+                sha256(token),
+                Date.now() + config.passwordReset.ttlSeconds * 1000,
+                DAY_MS,
+            );
+            await config.emailVerification.mailer.sendPasswordReset(
+                user.email,
+                link,
+            );
+            log.info("password reset email sent", { userId: user.id });
+        } catch (error) {
+            log.error("password reset email failed", {
+                userId: user.id,
+                error: String(error),
+            });
         }
     }
 
@@ -627,7 +675,7 @@ export function createRoutes(config: AuthConfig) {
                     });
                     return json({
                         mfaRequired: true,
-                        mfaToken: await signMfaToken(user.id),
+                        mfaToken: await signMfaToken(user),
                     });
                 }
 
@@ -669,6 +717,10 @@ export function createRoutes(config: AuthConfig) {
                 const user = db.findUserById(claims.userId);
                 if (!user?.totp_enabled_at) {
                     return restart("invalid_token", claims.userId);
+                }
+                // The password was reset after this sign-in started.
+                if (claims.pwd !== passwordFingerprint(user.password_hash)) {
+                    return restart("password_changed", user.id);
                 }
 
                 const factor = await checkSecondFactor(
@@ -793,6 +845,119 @@ export function createRoutes(config: AuthConfig) {
                 // an unknown address. sendVerification logs its own errors.
                 void sendVerification(user, ctx.log);
                 return accepted();
+            },
+        },
+
+        "/password/forgot": {
+            OPTIONS: preflight,
+            POST: async (request, server, ctx) => {
+                const ip = clientIp(request, server);
+                if (!allow(ip)) {
+                    ctx.log.warn("password reset rate limited", {
+                        clientIp: ip,
+                    });
+                    return fail("rate_limited", 429);
+                }
+                const email = field(await readBody(request), "email")
+                    .trim()
+                    .toLowerCase();
+                // Same answer, as fast, whether or not the account exists, so
+                // this can't be used to find accounts.
+                const accepted = () => json({ accepted: true }, 202);
+                const user =
+                    email.length <= 254 && emailPattern.test(email)
+                        ? db.findUserByEmail(email)
+                        : null;
+                if (!user) {
+                    ctx.log.info("password reset skipped", {
+                        email: maskEmail(email),
+                        reason: "unknown_email",
+                        clientIp: ip,
+                    });
+                    return accepted();
+                }
+                ctx.userId = user.id;
+                // Per account, so many IPs together can't flood an inbox.
+                const sent = db.passwordResetSent(user.id);
+                const now = Date.now();
+                const reason = !sent
+                    ? null
+                    : now - sent.sentAt <
+                        config.passwordReset.cooldownSeconds * 1000
+                      ? "cooldown"
+                      : sent.sends >= config.passwordReset.maxPerDay &&
+                          now - sent.windowStartedAt < DAY_MS
+                        ? "limit"
+                        : null;
+                if (reason) {
+                    ctx.log.info("password reset skipped", {
+                        userId: user.id,
+                        reason,
+                        clientIp: ip,
+                    });
+                    return accepted();
+                }
+                ctx.log.info("password reset requested", {
+                    userId: user.id,
+                    clientIp: ip,
+                });
+                // Not awaited, so a known address answers as fast as an
+                // unknown one. sendPasswordReset logs its own errors.
+                void sendPasswordReset(user, ctx.log);
+                return accepted();
+            },
+        },
+
+        "/password/reset": {
+            OPTIONS: preflight,
+            POST: async (request, server, ctx) => {
+                const ip = clientIp(request, server);
+                if (!allow(ip)) {
+                    ctx.log.warn("password reset rate limited", {
+                        clientIp: ip,
+                    });
+                    return fail("rate_limited", 429);
+                }
+                const body = await readBody(request);
+                const token = field(body, "token");
+                const password = field(body, "password");
+                // Real tokens are 43 characters.
+                const tokenHash =
+                    token && token.length <= 64 ? sha256(token) : null;
+                const reject = (reason: string, userId?: string) =>
+                    ctx.log.warn("password reset rejected", {
+                        reason,
+                        clientIp: ip,
+                        ...(userId ? { userId } : {}),
+                    });
+                const userId = tokenHash
+                    ? db.findPasswordReset(tokenHash)
+                    : null;
+                if (!tokenHash || !userId) {
+                    reject("invalid_link");
+                    return fail("invalid_reset_link", 400);
+                }
+                ctx.userId = userId;
+                // The same rules as sign-up. A refused password leaves the
+                // link usable, so the user can try another one.
+                if (password.length < 8 || password.length > 256) {
+                    reject("invalid_password", userId);
+                    return fail("invalid_password_length", 400);
+                }
+                if ((await config.passwordCheck?.(password)) === true) {
+                    reject("password_breached", userId);
+                    return fail("password_breached", 400);
+                }
+                const passwordHash = await Bun.password.hash(password);
+                // Checks the link again: another request may have used it
+                // while this one was hashing.
+                if (db.resetPassword(tokenHash, passwordHash) !== userId) {
+                    reject("invalid_link", userId);
+                    return fail("invalid_reset_link", 400);
+                }
+                clearRefreshCookie(request);
+                ctx.log.info("password reset", { userId });
+                return json({ reset: true });
             },
         },
 

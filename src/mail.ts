@@ -1,28 +1,50 @@
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import type { Logger } from "./log";
 
-// Sends the emails auth_service needs. The link in a verification email is
-// a credential: never log it, except with the "log" transport, which exists
-// so local development and the e2e suite work without a mail provider.
+// Sends the emails auth_service needs. The link in a verification or
+// password reset email is a credential: never log it, except with the "log"
+// transport, which exists so local development and the e2e suite work
+// without a mail provider.
 export type Mailer = {
     sendVerification(to: string, link: string): Promise<void>;
+    sendPasswordReset(to: string, link: string): Promise<void>;
 };
 
-function verificationEmail(link: string) {
-    const subject = "Confirm your email address";
-    const text = [
-        "Confirm your email address to finish creating your account:",
-        "",
-        link,
-        "",
-        "The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and the sign-up is never confirmed.",
-    ].join("\n");
+type Email = { subject: string; text: string; html: string };
+
+// A short email with one button: `intro` above the link, `outro` below.
+function linkEmail(
+    subject: string,
+    intro: string,
+    button: string,
+    outro: string,
+    link: string,
+): Email {
+    const text = [intro, "", link, "", outro].join("\n");
     const href = link.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
-    const html = `<p>Confirm your email address to finish creating your account:</p>
-<p><a href="${href}">Confirm email address</a></p>
-<p>The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and the sign-up is never confirmed.</p>`;
+    const html = `<p>${intro}</p>
+<p><a href="${href}">${button}</a></p>
+<p>${outro}</p>`;
     return { subject, text, html };
 }
+
+const verificationEmail = (link: string) =>
+    linkEmail(
+        "Confirm your email address",
+        "Confirm your email address to finish creating your account:",
+        "Confirm email address",
+        "The link works once and expires soon. If you didn't sign up yourself, don't click it: ignore this email and the sign-up is never confirmed.",
+        link,
+    );
+
+const passwordResetEmail = (link: string) =>
+    linkEmail(
+        "Reset your password",
+        "Someone asked to reset the password of your account. To choose a new password, open this link:",
+        "Choose a new password",
+        "The link works once and expires in an hour. Resetting signs you out on every device. If you didn't ask for this, ignore this email: your password stays as it is.",
+        link,
+    );
 
 // The SDK has no timeouts by default; sign-up waits on this send.
 const sesTimeouts = { connectionTimeout: 3000, requestTimeout: 5000 };
@@ -36,39 +58,38 @@ export function createSesMailer({
     from: string;
     client?: Pick<SESv2Client, "send">;
 }): Mailer {
-    return {
-        async sendVerification(to, link) {
-            const { subject, text, html } = verificationEmail(link);
-            await client.send(
-                new SendEmailCommand({
-                    FromEmailAddress: from,
-                    Destination: { ToAddresses: [to] },
-                    Content: {
-                        Simple: {
-                            Subject: { Data: subject, Charset: "UTF-8" },
-                            Body: {
-                                Text: { Data: text, Charset: "UTF-8" },
-                                Html: { Data: html, Charset: "UTF-8" },
-                            },
+    async function send(to: string, { subject, text, html }: Email) {
+        await client.send(
+            new SendEmailCommand({
+                FromEmailAddress: from,
+                Destination: { ToAddresses: [to] },
+                Content: {
+                    Simple: {
+                        Subject: { Data: subject, Charset: "UTF-8" },
+                        Body: {
+                            Text: { Data: text, Charset: "UTF-8" },
+                            Html: { Data: html, Charset: "UTF-8" },
                         },
                     },
-                }),
-            );
-        },
+                },
+            }),
+        );
+    }
+    return {
+        sendVerification: (to, link) => send(to, verificationEmail(link)),
+        sendPasswordReset: (to, link) => send(to, passwordResetEmail(link)),
     };
 }
 
 // Writes the email, full address and link included, to the log instead of
 // sending it. Local use only: the e2e suite reads the link from here.
 export function createLogMailer(logger: Logger): Mailer {
+    const write = (kind: string) => async (to: string, link: string) => {
+        logger.warn("email not sent (MAIL_TRANSPORT=log)", { kind, to, link });
+    };
     return {
-        async sendVerification(to, link) {
-            logger.warn("email not sent (MAIL_TRANSPORT=log)", {
-                kind: "verification",
-                to,
-                link,
-            });
-        },
+        sendVerification: write("verification"),
+        sendPasswordReset: write("password_reset"),
     };
 }
 

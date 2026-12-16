@@ -67,6 +67,11 @@ export async function startServer(options: ServerOptions = {}) {
             ttlSeconds: 24 * 60 * 60,
             resendCooldownSeconds: 60,
         },
+        passwordReset: options.passwordReset ?? {
+            ttlSeconds: 60 * 60,
+            cooldownSeconds: 60,
+            maxPerDay: 5,
+        },
         loginBackoff: options.loginBackoff ?? {
             threshold: 5,
             baseSeconds: 30,

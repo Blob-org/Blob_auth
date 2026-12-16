@@ -239,6 +239,109 @@ paths:
         "429":
           $ref: "#/components/responses/TooManyRequests"
 
+  /password/forgot:
+    post:
+      summary: Ask for a password reset email
+      description: |
+        Always answers `202`, whether or not the address has an account, so
+        it can't be used to find accounts. For an account it emails a link
+        (`<APP_URL>/reset-password#token=…`) that works once and expires
+        after 1 hour. A new link replaces the previous one. At most one email
+        per account per minute, and 5 per day.
+      operationId: forgotPassword
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        "202":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted:
+                    type: boolean
+                    const: true
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /password/reset:
+    post:
+      summary: Choose a new password with a reset link
+      description: |
+        Sets a new password using the token from the reset email. The new
+        password must follow the sign-up rules (8–256 characters, not in a
+        known data breach). A refused password leaves the link usable.
+
+        On success the link is used up, every session of the account is
+        signed out (refresh tokens revoked; access tokens already issued
+        last until they expire, at most 15 minutes), the per-account login
+        backoff is cleared, and an unconfirmed address counts as confirmed.
+        The user then signs in again, with their MFA code if MFA is on.
+      operationId: resetPassword
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token:
+                  type: string
+                  description: The `token` from the link's fragment.
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 256
+      responses:
+        "200":
+          description: Password changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reset]
+                properties:
+                  reset:
+                    type: boolean
+                    const: true
+        "400":
+          description: |
+            The link is unknown, used, replaced or expired; or the password
+            isn't 8–256 characters or appears in a known data breach.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                link:
+                  value:
+                    error: This password reset link is invalid, used or expired. Ask for a new one
+                    code: invalid_reset_link
+                password:
+                  value:
+                    error: Password must be 8-256 characters
+                    code: invalid_password_length
+                breached:
+                  value:
+                    error: This password has appeared in a data breach. Choose another one
+                    code: password_breached
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
   /login/mfa:
     post:
       summary: Finish logging in with a code
@@ -714,6 +817,7 @@ components:
             - email_not_verified
             - verification_expired
             - invalid_verification_link
+            - invalid_reset_link
             - erase_failed
             - internal_error
             - not_found
@@ -761,6 +865,7 @@ components:
             - email_not_verified
             - verification_expired
             - invalid_verification_link
+            - invalid_reset_link
             - erase_failed
             - internal_error
             - not_found

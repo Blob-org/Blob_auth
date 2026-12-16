@@ -57,6 +57,8 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 | `POST /register` | `{ email, password }` (password 8–256 chars) | `201 { id, email, verificationRequired: true, emailSent }` and emails a confirmation link, `400 password_breached` if the password appears in a known data breach, `409` if the email exists |
 | `POST /verify-email` | `{ token }` (from the link) | `200 { verified: true }`; `400` for an unknown, used, replaced or expired link |
 | `POST /verify-email/resend` | `{ email }` | Always `202 { accepted: true }`; sends a new link only to an unconfirmed account within 24 hours of sign-up, at most once a minute and 5 emails per sign-up |
+| `POST /password/forgot` | `{ email }` | Always `202 { accepted: true }`; emails a reset link only when the address has an account, at most once a minute and 5 times a day |
+| `POST /password/reset` | `{ token, password }` (token from the link) | `200 { reset: true }`, signs the account out everywhere; `400 invalid_reset_link` for an unknown, used, replaced or expired link; `400 invalid_password_length` or `password_breached` (the link still works) |
 | `POST /login` | `{ email, password }` | `200 { accessToken }` and sets the refresh cookie, `401` on bad credentials, `403 email_not_verified` when the password is right but the email isn't confirmed yet, `403 verification_expired` when the 24 hours to confirm it have passed (sign up again), `429 login_backoff` (with `Retry-After` and `retryAfterSeconds`) after too many wrong passwords for this address. With MFA on: `200 { mfaRequired: true, mfaToken }` and no cookie |
 | `POST /login/mfa` | `{ mfaToken, code }` | `200 { accessToken }` and sets the refresh cookie; `401 { error, code }` for a wrong code (try again) or `401 { error, code, restart: true }` to start over |
 | `POST /mfa/setup` | – (`Authorization: Bearer …`) | `200 { secret, otpauthUrl }`; `409` if MFA is on |
@@ -73,6 +75,8 @@ Full reference with request/response schemas: **http://localhost:4000/docs** (Sw
 **Deleting an account (GDPR right to erasure).** `DELETE /me` first calls every URL in `ERASE_URLS` (comma-separated, default `http://localhost:3000/files`, compose uses `http://blob:3000/files`) with `DELETE` and the user's own access token, so each service erases that user's data. Only when all of them return 2xx are the user and their sessions deleted. Add todos_service's erase endpoint to the list once it exists.
 
 **Email verification.** A new account can't sign in until its address is confirmed, so the storage quota can't be multiplied with made-up addresses. `POST /register` emails a link to `<APP_URL>/verify-email#token=…` (the token is in the fragment, so it never reaches a server log or a `Referer` header). The frontend posts the token to `POST /verify-email`. A link works once and a resend replaces it. Every link, resent ones too, expires 24 hours after sign-up; after that, signing up again with the same address starts over, so nobody can hold someone else's address by resending. Only its SHA-256 is stored. `POST /login` answers `403 email_not_verified` only after the password check, so it reveals no more than before. Accounts that existed before this feature count as confirmed.
+
+**Forgot password.** `POST /password/forgot` answers the same `202` whether or not the address has an account, and doesn't wait for the mail provider, so it can't be used to find accounts. For an account it emails `<APP_URL>/reset-password#token=…`: a random 32-byte token, stored only as its SHA-256, that works once and expires after 1 hour; a new request replaces the earlier link. Each account gets at most one reset email a minute and 5 a day, whatever IPs ask. `POST /password/reset` applies the sign-up password rules (length and the breached-password check). On success, in one transaction, it sets the password, uses up the link, revokes every refresh token of the account, clears the login backoff streak, and marks an unconfirmed address as confirmed, even past the 24 hours to confirm it (only its owner could open the email; this also takes over a sign-up someone else made with that address). A sign-in that passed the password step before the reset can't finish its code step. Access tokens already issued keep working until they expire (15 minutes). MFA stays on, so the next sign-in still asks for the code.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -127,10 +131,10 @@ const { payload } = await jwtVerify(token, jwks, {
 | --- | --- |
 | `src/app.ts` | `startServer(options)`: reads config from options or env and starts `Bun.serve()`. |
 | `src/routes.ts` | All routes, token signing, cookies, CORS. |
-| `src/db.ts` | `bun:sqlite` queries (`users`, `refresh_tokens`, `recovery_codes`, `email_verifications`). Opening the database runs the migrations. |
+| `src/db.ts` | `bun:sqlite` queries (`users`, `refresh_tokens`, `recovery_codes`, `email_verifications`, `login_failures`, `password_resets`). Opening the database runs the migrations. |
 | `src/migrate.ts`, `src/migrations/*.sql` | Versioned schema changes, see [Database migrations](#database-migrations). |
 | `src/mfa.ts` | TOTP checking, recovery codes, and encryption of TOTP secrets. |
-| `src/mail.ts` | Verification emails: Amazon SES, or the log for local use (`MAIL_TRANSPORT`). |
+| `src/mail.ts` | Verification and password reset emails: Amazon SES, or the log for local use (`MAIL_TRANSPORT`). |
 | `src/pwned.ts` | Breached-password check at sign-up (Have I Been Pwned range API, `PWNED_PASSWORDS`). |
 | `src/keys.ts` | Loads the private JWK and derives the public JWK. |
 | `openapi.yaml`, `src/docs.ts` | OpenAPI spec and the `/docs` + `/openapi.json` routes. `src/openapi.test.ts` fails if a route is added or removed without updating the spec. |
@@ -182,11 +186,18 @@ Always present: `time` (ISO 8601), `level`, `service` (`"auth"`), `message`. Lin
 | `email verification failed` | info | `clientIp`: an unknown, used or expired link |
 | `resend skipped` | info | `reason` (`unknown_email`, `already_verified`, `cooldown`, `limit`, `expired`), `email` (masked) or `userId` |
 | `stale unverified account removed` | info | `email` (masked): an unconfirmed sign-up past its link's lifetime gave up the address |
+| `password reset requested` | info | `userId`, `clientIp`: an email is being sent |
+| `password reset email sent` | info | `userId` |
+| `password reset email failed` | error | `userId`, `error`: the mail provider refused or was unreachable; the user can ask again after a minute |
+| `password reset skipped` | info | `reason` (`unknown_email`, `cooldown`, `limit`), `email` (masked) or `userId`, `clientIp` |
+| `password reset rejected` | warn | `reason` (`invalid_link`, `invalid_password`, `password_breached`), `clientIp`, `userId` once the link is known |
+| `password reset` | info | `userId`: the password changed and every session was revoked |
+| `password reset rate limited` | warn | `clientIp` |
 | `login refused` | info | `reason` (`email_not_verified`, `verification_expired`), `userId`, `clientIp`: the password was right |
 | `register rejected` | warn | `reason` (`invalid_email`, `invalid_password`, `password_breached`, `duplicate`, `rate_limited`), `email` (masked) or `clientIp` |
 | `login succeeded` | info | `userId`, `clientIp`, and `mfa` (`totp` or `recovery`) after the code step |
 | `mfa challenge issued` | info | `userId`, `clientIp`: the password was right and a code is needed |
-| `mfa failed` | warn | `reason` (`wrong_code`, `expired_token`, `invalid_token`, `too_many_attempts`), `clientIp`, `userId` when known, `during` (`enable` or `disable`) outside login |
+| `mfa failed` | warn | `reason` (`wrong_code`, `expired_token`, `invalid_token`, `too_many_attempts`, `password_changed`), `clientIp`, `userId` when known, `during` (`enable` or `disable`) outside login |
 | `mfa rate limited` | warn | `clientIp` |
 | `recovery code used` | warn | `userId`, `remaining` |
 | `mfa setup started` / `mfa enabled` / `mfa disabled` | info | `userId` |
