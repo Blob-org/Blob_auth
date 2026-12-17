@@ -179,6 +179,67 @@ export function openDb(path: string) {
             return changes === 1;
         },
 
+        // Starts a sign-in attempt for this address, for the per-account
+        // backoff. Locked: returns when it may try again and counts nothing.
+        // Otherwise counts the attempt as a wrong password up front, so
+        // parallel requests can't all get past the check before any of them
+        // is counted; clearLoginFailures undoes it when the password is
+        // right. A streak older than `resetMs` starts over. From the
+        // `threshold`th attempt on, sign-in locks for `baseMs`, doubling each
+        // time, up to `maxMs`.
+        beginLoginAttempt: db.transaction(
+            (
+                email: string,
+                now: number,
+                p: {
+                    threshold: number;
+                    baseMs: number;
+                    maxMs: number;
+                    resetMs: number;
+                },
+            ):
+                | { locked: true; lockedUntil: number }
+                | { locked: false; failures: number; lockedUntil: number } => {
+                // Old streaks, of any address, are forgotten.
+                db.query(
+                    "DELETE FROM login_failures WHERE last_failure_at < ? AND locked_until < ?",
+                ).run(now - p.resetMs, now);
+                const row = db
+                    .query<
+                        { failures: number; locked_until: number },
+                        [string]
+                    >(
+                        "SELECT failures, locked_until FROM login_failures WHERE email = ?",
+                    )
+                    .get(email);
+                if (row && row.locked_until > now) {
+                    return { locked: true, lockedUntil: row.locked_until };
+                }
+                const failures = (row?.failures ?? 0) + 1;
+                const lockedUntil =
+                    failures >= p.threshold
+                        ? now +
+                          Math.min(
+                              p.baseMs * 2 ** (failures - p.threshold),
+                              p.maxMs,
+                          )
+                        : 0;
+                db.query(
+                    `INSERT INTO login_failures (email, failures, last_failure_at, locked_until)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT (email) DO UPDATE SET
+                        failures = excluded.failures,
+                        last_failure_at = excluded.last_failure_at,
+                        locked_until = excluded.locked_until`,
+                ).run(email, failures, now, lockedUntil);
+                return { locked: false, failures, lockedUntil };
+            },
+        ),
+
+        clearLoginFailures(email: string) {
+            db.query("DELETE FROM login_failures WHERE email = ?").run(email);
+        },
+
         // Deletes the account for `email` if it was never confirmed and was
         // created before `createdBefore`. True if one was deleted.
         deleteUnverifiedUser(email: string, createdBefore: number): boolean {

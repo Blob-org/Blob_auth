@@ -12,6 +12,7 @@ import {
     otpauthUrl,
     type SecretBox,
 } from "./mfa";
+import type { PasswordCheck } from "./pwned";
 import { createRateLimiter } from "./rateLimit";
 import {
     createProxyCheck,
@@ -45,6 +46,20 @@ export type AuthConfig = {
         // Minimum time between two emails to the same user.
         resendCooldownSeconds: number;
     };
+    // Per-account slowdown after wrong passwords, on top of the per-IP
+    // limit, so many IPs can't take turns guessing one account's password.
+    loginBackoff: {
+        // Wrong passwords in a row before sign-in is locked.
+        threshold: number;
+        // The first lock; each further wrong password doubles it.
+        baseSeconds: number;
+        maxSeconds: number;
+        // A streak with no wrong password for this long starts over.
+        resetSeconds: number;
+    };
+    // Rejects passwords known from data breaches at sign-up; null turns it
+    // off. See pwned.ts.
+    passwordCheck: PasswordCheck | null;
     mfa: {
         box: SecretBox;
         // Shown as the account's name in authenticator apps.
@@ -104,6 +119,9 @@ export function maskEmail(email: string) {
 // reading responses and logs, and may be reworded.
 const ERRORS = {
     rate_limited: "Too many requests",
+    login_backoff: "Too many wrong passwords for this account. Try again later",
+    password_breached:
+        "This password has appeared in a data breach. Choose another one",
     invalid_email: "Invalid email",
     invalid_password_length: "Password must be 8-256 characters",
     email_taken: "Email already registered",
@@ -213,7 +231,7 @@ export function createRoutes(config: AuthConfig) {
         "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
         "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Expose-Headers": "X-Request-Id",
+        "Access-Control-Expose-Headers": "X-Request-Id, Retry-After",
         Vary: "Origin",
     };
 
@@ -482,6 +500,12 @@ export function createRoutes(config: AuthConfig) {
                     reject("duplicate");
                     return fail("email_taken", 409);
                 }
+                // After the duplicate check: no third-party call when the
+                // answer is 409 anyway.
+                if ((await config.passwordCheck?.(password)) === true) {
+                    reject("password_breached");
+                    return fail("password_breached", 400);
+                }
 
                 const user = db.createUser(
                     email,
@@ -512,6 +536,44 @@ export function createRoutes(config: AuthConfig) {
                     return fail("rate_limited", 429);
                 }
                 const { email, password } = await readCredentials(request);
+                // No account has an address this long (sign-up refuses
+                // them), so don't store it in the backoff table.
+                if (email.length > 254) {
+                    ctx.log.warn("login failed", {
+                        clientIp: ip,
+                        reason: "unknown_email",
+                    });
+                    return fail("invalid_credentials", 401);
+                }
+                // Before the password check, so a locked account can't be
+                // guessed at all. Unknown addresses are counted the same way,
+                // so a lock says nothing about whether an account exists.
+                const now = Date.now();
+                const { loginBackoff: b } = config;
+                const attempt = db.beginLoginAttempt(email, now, {
+                    threshold: b.threshold,
+                    baseMs: b.baseSeconds * 1000,
+                    maxMs: b.maxSeconds * 1000,
+                    resetMs: b.resetSeconds * 1000,
+                });
+                if (attempt.locked) {
+                    const retryAfterSeconds = Math.ceil(
+                        (attempt.lockedUntil - now) / 1000,
+                    );
+                    ctx.log.warn("login locked", {
+                        email: maskEmail(email),
+                        clientIp: ip,
+                        retryAfterSeconds,
+                    });
+                    const response = fail("login_backoff", 429, {
+                        retryAfterSeconds,
+                    });
+                    response.headers.set(
+                        "Retry-After",
+                        String(retryAfterSeconds),
+                    );
+                    return response;
+                }
                 const user = db.findUserByEmail(email);
                 const valid = await Bun.password.verify(
                     password,
@@ -524,9 +586,19 @@ export function createRoutes(config: AuthConfig) {
                         email: maskEmail(email),
                         clientIp: ip,
                         reason: user ? "wrong_password" : "unknown_email",
+                        failures: attempt.failures,
+                        ...(attempt.lockedUntil
+                            ? {
+                                  lockedForSeconds: Math.ceil(
+                                      (attempt.lockedUntil - now) / 1000,
+                                  ),
+                              }
+                            : {}),
                     });
                     return fail("invalid_credentials", 401);
                 }
+                // The attempt was counted up front; the password was right.
+                db.clearLoginFailures(email);
 
                 ctx.userId = user.id;
                 // Only after the password check, so this doesn't tell anyone

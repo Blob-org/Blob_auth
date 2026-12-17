@@ -35,6 +35,8 @@ async function setup(
     const db = serverOptions.db ?? openDb(serverOptions.dbPath ?? ":memory:");
     const server = await startServer({
         db,
+        // No network in tests; the check has its own tests.
+        passwordCheck: null,
         emailVerification: {
             mailer: {
                 async sendVerification(to, link) {
@@ -1033,7 +1035,7 @@ test("opening an older database adds the MFA columns", () => {
 test("logs the schema migration at startup, once", async () => {
     const dbPath = join(mkdtempSync(join(tmpdir(), "auth-")), "auth.sqlite");
     const first = await setup({ dbPath });
-    expect(first.find("database migrated")).toMatchObject([{ from: 0, to: 3 }]);
+    expect(first.find("database migrated")).toMatchObject([{ from: 0, to: 4 }]);
 
     const again = await setup({ dbPath });
     expect(again.find("database migrated")).toEqual([]);
@@ -1417,5 +1419,165 @@ describe("email verification", () => {
         await Bun.sleep(10);
         // A trailing slash on APP_URL doesn't double up.
         expect(links[0]).toStartWith("http://app.test/verify-email#token=");
+    });
+});
+
+describe("login backoff", () => {
+    const wrong = { ...credentials, password: "not the password" };
+
+    test("locks an account after 5 wrong passwords, doubling up to the cap", async () => {
+        startClock();
+        const { post, find } = await setup({
+            loginBackoff: {
+                threshold: 5,
+                baseSeconds: 30,
+                maxSeconds: 60,
+                resetSeconds: 3600,
+            },
+        });
+        await post("/register", credentials);
+        for (let i = 0; i < 5; i++) {
+            expect((await post("/login", wrong)).status).toBe(401);
+        }
+
+        // Locked: even the right password isn't checked.
+        const locked = await post("/login", credentials);
+        expect(locked.status).toBe(429);
+        expect(locked.headers.get("retry-after")).toBe("30");
+        expect(await locked.json()).toMatchObject({
+            code: "login_backoff",
+            retryAfterSeconds: 30,
+        });
+        expect(find("login locked")).toHaveLength(1);
+
+        // The next wrong password doubles the lock, then the cap holds.
+        advance(30);
+        expect((await post("/login", wrong)).status).toBe(401);
+        expect(
+            (await (await post("/login", credentials)).json())
+                .retryAfterSeconds,
+        ).toBe(60);
+        advance(60);
+        await post("/login", wrong);
+        expect(
+            (await (await post("/login", credentials)).json())
+                .retryAfterSeconds,
+        ).toBe(60);
+
+        // Once it passes, the right password works and clears the streak.
+        advance(60);
+        expect((await post("/login", credentials)).status).toBe(200);
+        expect((await post("/login", wrong)).status).toBe(401);
+        expect((await post("/login", credentials)).status).toBe(200);
+    });
+
+    test("counts per address, case-insensitively, wherever the attempts come from", async () => {
+        startClock();
+        const { base, post } = await setup({ trustProxy: true });
+        await post("/register", credentials);
+        const other = { email: "other@example.com", password: "another one" };
+        await post("/register", other);
+        for (let i = 0; i < 5; i++) {
+            const response = await fetch(`${base}/login`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    // A new address every time: the IP limit never applies.
+                    "X-Forwarded-For": `10.0.0.${i + 1}`,
+                },
+                body: JSON.stringify({
+                    ...wrong,
+                    email: i % 2 ? "USER@example.com" : "user@example.com",
+                }),
+            });
+            expect(response.status).toBe(401);
+        }
+        expect((await post("/login", credentials)).status).toBe(429);
+        expect((await post("/login", other)).status).toBe(200);
+    });
+
+    test("parallel guesses can't get past the lock", async () => {
+        startClock();
+        const { post } = await setup();
+        await post("/register", credentials);
+        const statuses = await Promise.all(
+            [...Array(12)].map(() => post("/login", wrong)),
+        );
+        expect(statuses.filter((r) => r.status === 401)).toHaveLength(5);
+        expect(statuses.filter((r) => r.status === 429)).toHaveLength(7);
+        expect((await post("/login", credentials)).status).toBe(429);
+    });
+
+    test("an address too long for any account is refused without being stored", async () => {
+        const { post } = await setup();
+        const long = { email: `${"a".repeat(300)}@example.com`, password: "x" };
+        // Never counted, so never locked.
+        for (let i = 0; i < 7; i++) {
+            expect((await post("/login", long)).status).toBe(401);
+        }
+    });
+
+    test("the right password clears the streak even when sign-in is refused for another reason", async () => {
+        startClock();
+        const { post } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        for (let i = 0; i < 4; i++) await post("/login", wrong);
+        expect((await post("/login", credentials)).status).toBe(403);
+        for (let i = 0; i < 4; i++) {
+            expect((await post("/login", wrong)).status).toBe(401);
+        }
+        expect((await post("/login", credentials)).status).toBe(403);
+    });
+
+    test("unknown addresses get the same answers, so a lock reveals nothing", async () => {
+        startClock();
+        const { post } = await setup();
+        const nobody = { email: "nobody@example.com", password: "whatever1" };
+        for (let i = 0; i < 5; i++) {
+            expect((await post("/login", nobody)).status).toBe(401);
+        }
+        const response = await post("/login", nobody);
+        expect(response.status).toBe(429);
+        expect((await response.json()).code).toBe("login_backoff");
+    });
+
+    test("a streak older than the reset time starts over", async () => {
+        startClock();
+        const { post } = await setup();
+        await post("/register", credentials);
+        for (let i = 0; i < 4; i++) await post("/login", wrong);
+        advance(60 * 60 + 1);
+        for (let i = 0; i < 4; i++) {
+            expect((await post("/login", wrong)).status).toBe(401);
+        }
+        expect((await post("/login", credentials)).status).toBe(200);
+    });
+});
+
+describe("breached passwords", () => {
+    test("sign-up refuses a breached password and accepts others", async () => {
+        const checked: string[] = [];
+        const { post, find } = await setup({
+            passwordCheck: async (password) => {
+                checked.push(password);
+                return password === "password123";
+            },
+        });
+        const breached = await post("/register", {
+            email: "a@example.com",
+            password: "password123",
+        });
+        expect(breached.status).toBe(400);
+        expect((await breached.json()).code).toBe("password_breached");
+        expect(find("register rejected")).toEqual([
+            expect.objectContaining({ reason: "password_breached" }),
+        ]);
+        expect((await post("/register", credentials)).status).toBe(201);
+        expect(checked).toEqual(["password123", credentials.password]);
+    });
+
+    test("sign-up goes ahead when the check can't tell", async () => {
+        const { post } = await setup({ passwordCheck: async () => null });
+        expect((await post("/register", credentials)).status).toBe(201);
     });
 });
