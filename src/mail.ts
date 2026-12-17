@@ -93,6 +93,39 @@ export function createLogMailer(logger: Logger): Mailer {
     };
 }
 
+// The frontend's address, which verification links point to. Required in
+// production: a missing APP_URL would silently send every user a link to
+// localhost, and no sign-up could be confirmed.
+export function appUrlFromEnv(env: Record<string, string | undefined>): string {
+    const raw = env.APP_URL?.trim();
+    if (!raw) {
+        if (env.NODE_ENV === "production") {
+            throw new Error(
+                "Set APP_URL (the frontend's address, e.g. https://files.example.com) when NODE_ENV=production: verification links point there.",
+            );
+        }
+        return "http://localhost:5173";
+    }
+    let url: URL;
+    try {
+        url = new URL(raw);
+    } catch {
+        throw new Error(`APP_URL must be an http(s) URL, not "${raw}".`);
+    }
+    // Links are <APP_URL>/verify-email#token=…, so a query or fragment
+    // here would break every one of them.
+    if (
+        (url.protocol !== "https:" && url.protocol !== "http:") ||
+        url.search ||
+        url.hash
+    ) {
+        throw new Error(
+            `APP_URL must be an http(s) URL without a query or fragment, not "${raw}".`,
+        );
+    }
+    return raw;
+}
+
 // MAIL_TRANSPORT: "ses" (needs MAIL_FROM, a verified SES identity) or "log"
 // (the default, for local use).
 export function mailerFromEnv(

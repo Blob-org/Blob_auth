@@ -163,8 +163,11 @@ paths:
     post:
       summary: Confirm an email address
       description: |
-        Uses the token from the link in the verification email. A link
-        works once, and only the latest one sent to a user works.
+        Uses the token from the link in the verification email, together
+        with the account's password, so that only whoever signed up can
+        confirm: the owner of an address can't confirm a sign-up someone
+        else made with it. A link works once, and only the latest one sent
+        to a user works. A wrong password leaves the link usable.
       operationId: verifyEmail
       security: []
       requestBody:
@@ -173,11 +176,15 @@ paths:
           application/json:
             schema:
               type: object
-              required: [token]
+              required: [token, password]
               properties:
                 token:
                   type: string
                   description: The `token` from the link's fragment.
+                password:
+                  type: string
+                  format: password
+                  description: The password chosen at sign-up.
       responses:
         "200":
           description: Confirmed. The user can now sign in.
@@ -199,6 +206,15 @@ paths:
               example:
                 error: This link is invalid or has expired
                 code: invalid_verification_link
+        "401":
+          description: Wrong password. The link still works.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: Wrong password
+                code: wrong_password
         "429":
           $ref: "#/components/responses/TooManyRequests"
 

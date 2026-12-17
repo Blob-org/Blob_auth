@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import type { SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { createLogger } from "./log";
-import { createLogMailer, createSesMailer, mailerFromEnv } from "./mail";
+import {
+    appUrlFromEnv,
+    createLogMailer,
+    createSesMailer,
+    mailerFromEnv,
+} from "./mail";
 
 const quiet = createLogger({ service: "auth", write: () => {} });
 
@@ -121,4 +126,32 @@ test("MAIL_TRANSPORT picks the mailer and refuses bad settings", () => {
     expect(() => mailerFromEnv({ MAIL_TRANSPORT: "smtp" }, quiet)).toThrow(
         /"ses" or "log"/,
     );
+});
+
+test("APP_URL is required in production and must be an http(s) URL", () => {
+    expect(appUrlFromEnv({})).toBe("http://localhost:5173");
+    expect(appUrlFromEnv({ APP_URL: " https://files.example.com " })).toBe(
+        "https://files.example.com",
+    );
+    expect(() => appUrlFromEnv({ NODE_ENV: "production" })).toThrow(
+        "Set APP_URL",
+    );
+    expect(() =>
+        appUrlFromEnv({ NODE_ENV: "production", APP_URL: "  " }),
+    ).toThrow("Set APP_URL");
+    expect(
+        appUrlFromEnv({
+            NODE_ENV: "production",
+            APP_URL: "https://files.example.com",
+        }),
+    ).toBe("https://files.example.com");
+    expect(() => appUrlFromEnv({ APP_URL: "files.example.com" })).toThrow(
+        "http(s) URL",
+    );
+    expect(() => appUrlFromEnv({ APP_URL: "javascript:alert(1)" })).toThrow(
+        "http(s) URL",
+    );
+    for (const APP_URL of ["https://x.example/?a=1", "https://x.example/#y"]) {
+        expect(() => appUrlFromEnv({ APP_URL })).toThrow("without a query");
+    }
 });

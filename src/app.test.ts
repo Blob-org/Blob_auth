@@ -1141,13 +1141,19 @@ describe("email verification", () => {
         expect(refused.headers.get("set-cookie")).toBeNull();
 
         const token = tokenFor(credentials.email);
-        const verified = await post("/verify-email", { token });
+        const verified = await post("/verify-email", {
+            token,
+            password: credentials.password,
+        });
         expect(verified.status).toBe(200);
         expect(await verified.json()).toEqual({ verified: true });
         expect((await post("/login", credentials)).status).toBe(200);
 
         // Used up.
-        const again = await post("/verify-email", { token });
+        const again = await post("/verify-email", {
+            token,
+            password: credentials.password,
+        });
         expect(again.status).toBe(400);
         expect(await again.json()).toMatchObject({
             code: "invalid_verification_link",
@@ -1184,6 +1190,65 @@ describe("email verification", () => {
         ).toBe(201);
     });
 
+    test("confirming needs the account's password, and a wrong one leaves the link usable", async () => {
+        const { post, tokenFor } = await setup({ verifyEmails: false });
+        await post("/register", credentials);
+        const token = tokenFor(credentials.email);
+
+        for (const password of [
+            undefined,
+            "",
+            "not the password",
+            "x".repeat(257),
+        ]) {
+            const refused = await post("/verify-email", { token, password });
+            expect(refused.status).toBe(401);
+            expect(await refused.json()).toMatchObject({
+                code: "wrong_password",
+            });
+        }
+        expect((await post("/login", credentials)).status).toBe(403);
+
+        expect(
+            (
+                await post("/verify-email", {
+                    token,
+                    password: credentials.password,
+                })
+            ).status,
+        ).toBe(200);
+        expect((await post("/login", credentials)).status).toBe(200);
+    });
+
+    test("the owner of an address can't confirm a sign-up someone else made with it", async () => {
+        startClock();
+        const { post, tokenFor } = await setup({ verifyEmails: false });
+        // Someone signs up with another person's address and their own
+        // password; the real owner gets the email and opens it.
+        await post("/register", {
+            email: credentials.email,
+            password: "the squatter's password",
+        });
+        const link = tokenFor(credentials.email);
+        expect(
+            (
+                await post("/verify-email", {
+                    token: link,
+                    password: credentials.password,
+                })
+            ).status,
+        ).toBe(401);
+        // Not confirmed, so once the link's lifetime is over the owner gets
+        // the address.
+        advance(60 * 60 + 1);
+        expect((await post("/register", credentials)).status).toBe(201);
+        await post("/verify-email", {
+            token: tokenFor(credentials.email),
+            password: credentials.password,
+        });
+        expect((await post("/login", credentials)).status).toBe(200);
+    });
+
     test("an unconfirmed account frees its address once its link has expired", async () => {
         startClock();
         const { post, tokenFor } = await setup({ verifyEmails: false });
@@ -1196,10 +1261,18 @@ describe("email verification", () => {
         const stale = tokenFor(credentials.email);
         expect((await post("/register", owner)).status).toBe(201);
         // The stale account's link went with it.
-        expect((await post("/verify-email", { token: stale })).status).toBe(
-            400,
-        );
-        await post("/verify-email", { token: tokenFor(credentials.email) });
+        expect(
+            (
+                await post("/verify-email", {
+                    token: stale,
+                    password: credentials.password,
+                })
+            ).status,
+        ).toBe(400);
+        await post("/verify-email", {
+            token: tokenFor(credentials.email),
+            password: owner.password,
+        });
         expect((await post("/login", credentials)).status).toBe(401);
         expect((await post("/login", owner)).status).toBe(200);
     });
@@ -1216,9 +1289,14 @@ describe("email verification", () => {
 
         advance(61);
         // The resent link ended with the first one; no more resends.
-        expect((await post("/verify-email", { token: resent })).status).toBe(
-            400,
-        );
+        expect(
+            (
+                await post("/verify-email", {
+                    token: resent,
+                    password: credentials.password,
+                })
+            ).status,
+        ).toBe(400);
         await post("/verify-email/resend", { email: credentials.email });
         await Bun.sleep(10);
         expect(sent).toHaveLength(2);
@@ -1238,6 +1316,7 @@ describe("email verification", () => {
             (
                 await post("/verify-email", {
                     token: tokenFor(credentials.email),
+                    password: credentials.password,
                 })
             ).status,
         ).toBe(200);
@@ -1262,6 +1341,7 @@ describe("email verification", () => {
             (
                 await post("/verify-email", {
                     token: tokenFor(credentials.email),
+                    password: credentials.password,
                 })
             ).status,
         ).toBe(400);
@@ -1297,12 +1377,22 @@ describe("email verification", () => {
         expect(second).not.toBe(first);
 
         // Only the latest link works.
-        expect((await post("/verify-email", { token: first })).status).toBe(
-            400,
-        );
-        expect((await post("/verify-email", { token: second })).status).toBe(
-            200,
-        );
+        expect(
+            (
+                await post("/verify-email", {
+                    token: first,
+                    password: credentials.password,
+                })
+            ).status,
+        ).toBe(400);
+        expect(
+            (
+                await post("/verify-email", {
+                    token: second,
+                    password: credentials.password,
+                })
+            ).status,
+        ).toBe(200);
 
         advance(61);
         await resend(credentials.email);

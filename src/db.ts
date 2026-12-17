@@ -283,6 +283,25 @@ export function openDb(path: string) {
             );
         },
 
+        // The account a still-valid link belongs to, with its password hash,
+        // so /verify-email can check the password before confirming.
+        pendingEmailVerification(
+            tokenHash: string,
+        ): { userId: string; passwordHash: string } | null {
+            return (
+                db
+                    .query<
+                        { userId: string; passwordHash: string },
+                        [string, number]
+                    >(
+                        `SELECT u.id AS userId, u.password_hash AS passwordHash
+                         FROM email_verifications v JOIN users u ON u.id = v.user_id
+                         WHERE v.token_hash = ? AND v.expires_at > ?`,
+                    )
+                    .get(tokenHash, Date.now()) ?? null
+            );
+        },
+
         // Marks the email verified and uses the link up. The user's id, or
         // null when the token is unknown, already used or expired.
         verifyEmail: db.transaction((tokenHash: string): string | null => {
