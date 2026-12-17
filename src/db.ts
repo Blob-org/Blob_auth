@@ -301,6 +301,109 @@ export function openDb(path: string) {
             return row.user_id;
         }),
 
+        // Stores a new reset link for the user, replacing any earlier one,
+        // so only the latest email works. Emails are counted per
+        // `windowMs`, starting over once a window has passed.
+        setPasswordReset(
+            userId: string,
+            tokenHash: string,
+            expiresAt: number,
+            windowMs: number,
+        ) {
+            const now = Date.now();
+            db.query(
+                `INSERT INTO password_resets (user_id, token_hash, expires_at, created_at, sends, window_started_at)
+                 VALUES ($userId, $tokenHash, $expiresAt, $now, 1, $now)
+                 ON CONFLICT (user_id) DO UPDATE SET
+                    token_hash = excluded.token_hash,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at,
+                    sends = CASE WHEN window_started_at <= $windowStart THEN 1 ELSE sends + 1 END,
+                    window_started_at = CASE WHEN window_started_at <= $windowStart THEN $now ELSE window_started_at END`,
+            ).run({
+                userId,
+                tokenHash,
+                expiresAt,
+                now,
+                windowStart: now - windowMs,
+            });
+        },
+
+        // When the user's latest reset email was sent, and how many were
+        // sent in the window that started at windowStartedAt; null if none.
+        passwordResetSent(userId: string): {
+            sentAt: number;
+            sends: number;
+            windowStartedAt: number;
+        } | null {
+            return (
+                db
+                    .query<
+                        {
+                            sentAt: number;
+                            sends: number;
+                            windowStartedAt: number;
+                        },
+                        [string]
+                    >(
+                        "SELECT created_at AS sentAt, sends, window_started_at AS windowStartedAt FROM password_resets WHERE user_id = ?",
+                    )
+                    .get(userId) ?? null
+            );
+        },
+
+        // The user a reset link belongs to, while it is unused and unexpired.
+        findPasswordReset(tokenHash: string): string | null {
+            return (
+                db
+                    .query<{ user_id: string }, [string, number]>(
+                        "SELECT user_id FROM password_resets WHERE token_hash = ? AND expires_at > ?",
+                    )
+                    .get(tokenHash, Date.now())?.user_id ?? null
+            );
+        },
+
+        // Uses the link up and sets the new password, all at once: the link
+        // is deleted, every session is revoked, the login backoff streak is
+        // cleared, and the address counts as confirmed (only its owner could
+        // open the email). The user's id, or null when the link is unknown,
+        // used (also by a request racing this one) or expired.
+        resetPassword: db.transaction(
+            (tokenHash: string, passwordHash: string): string | null => {
+                const now = Date.now();
+                const row = db
+                    .query<
+                        { user_id: string; email: string },
+                        [string, number]
+                    >(
+                        `SELECT r.user_id, u.email FROM password_resets r
+                         JOIN users u ON u.id = r.user_id
+                         WHERE r.token_hash = ? AND r.expires_at > ?`,
+                    )
+                    .get(tokenHash, now);
+                if (!row) return null;
+                // Expired rather than deleted, so the daily email count
+                // survives the reset.
+                db.query(
+                    "UPDATE password_resets SET expires_at = 0 WHERE user_id = ?",
+                ).run(row.user_id);
+                db.query(
+                    "UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?",
+                ).run(passwordHash, now, row.user_id);
+                // A pending sign-up link would otherwise still work.
+                db.query(
+                    "DELETE FROM email_verifications WHERE user_id = ?",
+                ).run(row.user_id);
+                db.query(
+                    "UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                ).run(now, row.user_id);
+                db.query("DELETE FROM login_failures WHERE email = ?").run(
+                    row.email,
+                );
+                return row.user_id;
+            },
+        ),
+
         // refresh_tokens and recovery_codes rows go with it (ON DELETE CASCADE).
         deleteUser(id: string) {
             db.query("DELETE FROM users WHERE id = ?").run(id);
