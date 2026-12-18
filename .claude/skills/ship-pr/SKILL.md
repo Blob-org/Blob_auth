@@ -8,7 +8,7 @@ description: Ship work from auth_service as a pull request that passes the repo'
 This repo is `Blob-org/Blob_auth`, and `main` is protected: nothing reaches it except through a PR whose four required checks pass. `.github/workflows/pr-checks.yml` runs two of them:
 
 - **labels**: the PR needs at least one of `feature`, `enhancement`, `bug` or `documentation`. Any of `wontfix`, `invalid` or `duplicate` fails it.
-- **issue**: the PR must reference an **open issue**, not a PR. `scripts/check-issue.ts` looks for `#N` in the PR title or description (so `Closes #N` counts), then for a branch named like `feat/N-short-desc`.
+- **issue**: the PR must reference an **open issue**, not a PR. Blob_infra's `scripts/check-issue.ts`, run by the shared workflow, looks for `#N` in the PR title or description (so `Closes #N` counts), then for a branch named like `feat/N-short-desc`.
 
 The other two:
 

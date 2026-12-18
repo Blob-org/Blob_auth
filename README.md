@@ -143,8 +143,7 @@ const { payload } = await jwtVerify(token, jwks, {
 | `scripts/gen-key.ts` | Prints a new Ed25519 key as an `.env` line. |
 | `scripts/gen-mfa-key.ts` | Prints a new `MFA_ENCRYPTION_KEY` line. |
 | `scripts/reset-mfa.ts` | Admin: turns MFA off for a locked-out user and signs them out. |
-| `scripts/check-issue.ts` | The PR `issue` check (see [PR rules](#pr-rules)). |
-| `.github/workflows/` | `ci.yml`, `pr-checks.yml` (labels, issue), `branch-name.yml`, `release.yml`. |
+| `.github/workflows/` | `ci.yml`, `release.yml`, and `pr-checks.yml` (labels, issue), `branch-name.yml` and `security.yml`, which call the shared workflows in Blob_infra. |
 | `Dockerfile`, `compose.yaml` | Container image and the local Docker stack. |
 
 ## Database migrations
@@ -235,13 +234,15 @@ Husky runs Biome on commit. On push, it checks the branch name (see below) and r
 | Job | What it checks |
 | --- | --- |
 | `secrets (gitleaks)` | No secrets anywhere in the git history. |
-| `dependencies (bun audit)` | No known vulnerabilities of moderate severity or above in the dependencies. One dev-only advisory is ignored, with the reason given in the workflow. |
-| `codeql (…)` | Static analysis of the TypeScript and of the workflow files. Findings appear under the repo's **Security → Code scanning**. |
+| `dependencies (bun audit)` | No known vulnerabilities of moderate severity or above in the dependencies. One dev-only advisory is ignored; the reason is in Blob_infra's `reusable-security.yml`. |
+| `codeql (…)` | Static analysis of the TypeScript and of the workflow files. Findings appear under the repo's **Security → Code scanning**. Skipped (not failed) where code scanning isn't available. |
 | `image (trivy)` | Builds the Docker image and fails on HIGH or CRITICAL vulnerabilities that have a fix, or on secrets baked into the image. |
 
 Dependabot (`.github/dependabot.yml`) opens weekly update PRs for dependencies, the base image and the GitHub Actions. It skips releases younger than 14 days. Each release gets an SBOM (`sbom.cdx.json`, CycloneDX) listing everything in the image.
 
 ## PR rules
+
+The branch-name, PR and security checks are shared: each workflow here calls its version in [Blob_infra](https://github.com/Blob-org/Blob_infra#shared-workflows) at `@v1`, so a check is changed there, not here. In branch protection they are named `pr-checks / labels`, `pr-checks / issue` and `branch-name / branch-name`.
 
 `main` is protected: changes reach it only through a pull request, and these four checks must pass (admins included):
 

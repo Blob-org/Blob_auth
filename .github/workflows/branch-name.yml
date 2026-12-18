@@ -1,5 +1,7 @@
 name: Branch name
 
+# Calls the shared workflow in Blob_infra (https://github.com/Blob-org/Blob_infra#shared-workflows).
+# Change the check there, not here.
 on:
   push:
     branches-ignore: [main]
@@ -10,20 +12,4 @@ permissions:
 
 jobs:
   branch-name:
-    name: branch-name
-    # Dependabot names its branches dependabot/<ecosystem>/<package>.
-    if: >
-      (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]')
-      || (github.event_name == 'push' && github.actor != 'dependabot[bot]')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require <type>/<issue>-slug
-        env:
-          # head_ref is set for pull_request; ref_name for push.
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: |
-          echo "Branch: $BRANCH"
-          if ! [[ "$BRANCH" =~ ^(feat|fix|docs|chore)/[0-9]+-[a-z0-9][a-z0-9-]*$ ]]; then
-            echo "::error::Branch '$BRANCH' must look like <feat|fix|docs|chore>/<issue number>-short-slug, e.g. feat/12-refresh-rotation."
-            exit 1
-          fi
+    uses: Blob-org/Blob_infra/.github/workflows/reusable-branch-name.yml@v1
