@@ -242,7 +242,7 @@ Dependabot (`.github/dependabot.yml`) opens weekly update PRs for dependencies, 
 
 ## PR rules
 
-The branch-name, PR and security checks are shared: each workflow here calls its version in [Blob_infra](https://github.com/Blob-org/Blob_infra#shared-workflows) at `@v1`, so a check is changed there, not here. In branch protection they are named `pr-checks / labels`, `pr-checks / issue` and `branch-name / branch-name`.
+The branch-name, PR and security checks are shared: each workflow here calls its version in [Blob_infra](https://github.com/Blob-org/Blob_infra#shared-workflows) pinned by commit SHA (Dependabot proposes a new release on its weekly run once it is 14 days old), so a check is changed there, not here. In branch protection they are named `pr-checks / labels`, `pr-checks / issue` and `branch-name / branch-name`.
 
 `main` is protected: changes reach it only through a pull request, and these four checks must pass (admins included):
 
