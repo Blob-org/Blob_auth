@@ -143,7 +143,7 @@ const { payload } = await jwtVerify(token, jwks, {
 | `scripts/gen-key.ts` | Prints a new Ed25519 key as an `.env` line. |
 | `scripts/gen-mfa-key.ts` | Prints a new `MFA_ENCRYPTION_KEY` line. |
 | `scripts/reset-mfa.ts` | Admin: turns MFA off for a locked-out user and signs them out. |
-| `.github/workflows/` | `ci.yml`, `release.yml`, and `pr-checks.yml` (labels, issue), `branch-name.yml` and `security.yml`, which call the shared workflows in Blob_infra. |
+| `.github/workflows/` | `ci.yml`, `release.yml`, and `pr-checks.yml` (labels, issue), `branch-name.yml`, `security.yml` and `static-analysis.yml`, which call the shared workflows in Blob_infra. |
 | `Dockerfile`, `compose.yaml` | Container image and the local Docker stack. |
 
 ## Database migrations
@@ -240,9 +240,11 @@ Husky runs Biome on commit. On push, it checks the branch name (see below) and r
 
 Dependabot (`.github/dependabot.yml`) opens weekly update PRs for dependencies, the base image and the GitHub Actions. It skips releases younger than 14 days. Each release gets an SBOM (`sbom.cdx.json`, CycloneDX) listing everything in the image.
 
+**Static analysis** (`.github/workflows/static-analysis.yml`, on every PR and on push to `main`): Semgrep's security rules, plus actionlint, shellcheck, hadolint and Trivy misconfiguration checks for whichever workflows, scripts and Dockerfiles the repo has. What each covers and how to accept a finding: [Blob_infra](https://github.com/Blob-org/Blob_infra#what-static-analysis-runs-where).
+
 ## PR rules
 
-The branch-name, PR and security checks are shared: each workflow here calls its version in [Blob_infra](https://github.com/Blob-org/Blob_infra#shared-workflows) pinned by commit SHA (Dependabot proposes a new release on its weekly run once it is 14 days old), so a check is changed there, not here. In branch protection they are named `pr-checks / labels`, `pr-checks / issue` and `branch-name / branch-name`.
+The branch-name, PR, security and static-analysis checks are shared: each workflow here calls its version in [Blob_infra](https://github.com/Blob-org/Blob_infra#shared-workflows) pinned by commit SHA (Dependabot proposes a new release on its weekly run once it is 14 days old), so a check is changed there, not here. In branch protection they are named `pr-checks / labels`, `pr-checks / issue` and `branch-name / branch-name`.
 
 `main` is protected: changes reach it only through a pull request, and these four checks must pass (admins included):
 
